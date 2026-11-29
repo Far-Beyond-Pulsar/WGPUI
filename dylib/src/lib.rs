@@ -14,7 +14,9 @@
 
 // Linked, not just depended on: a crate this library shares with the library below it must come
 // from that library, or it would be in both (rustc: "only shows up once").
-use profiling_dylib as _;
+use profiling_api as _;
+// With its C zlib backend, which build.rs exports.
+use flate2 as _;
 
 pub use gpui;
 pub use wgpu;

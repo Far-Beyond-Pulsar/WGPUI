@@ -10,9 +10,12 @@ build = "build.rs"
 crate-type = ["dylib"]
 
 [dependencies]
+# zlib's C library must be inside this library: build.rs exports its functions for the crates outside that call
+# them. Asked for here, so it does not depend on another crate in the build happening to enable it.
+flate2 = { version = "1", features = ["zlib"] }
 # The profiler (and the third-party crates it links: serde, chrono, SQLite) is the bottom library of the
 # stack: every library above links the ones below it, so a crate is in exactly one of them.
-profiling_dylib = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling" }
+profiling_api = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling" }
 # The feature set is the one every consumer builds with. Features are additive, so a consumer
 # that needs one more would build a different gpui than this library holds: add it here.
 gpui-ce = { path = "..", features = ["inspector", "flamegraph"] }
