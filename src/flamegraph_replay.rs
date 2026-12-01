@@ -1519,7 +1519,11 @@ fn render_mono_sprites_step(
 ) -> Result<ReplayRenderOutput, ReplayError> {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("flamegraph_replay_mono_sprites_shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("platform/cross/shaders/mono_sprites.wgsl").into()),
+        source: wgpu::ShaderSource::Wgsl(concat!(
+            include_str!("platform/cross/shaders/mono_sprites.wgsl"),
+            include_str!("platform/cross/shaders/text_correction.wgsl")
+        )
+        .into()),
     });
 
     let (globals_bind_group_layout, globals_bind_group) =

@@ -628,6 +628,12 @@ impl PlatformWindow for CrossWindow {
             .set(Some(callback));
     }
 
+    fn set_texture_exports(&self, exports: &[crate::TextureExport]) {
+        if let Some(renderer) = self.0.renderer.borrow_mut().as_mut() {
+            renderer.set_texture_exports(exports);
+        }
+    }
+
     fn draw(&self, scene: &crate::Scene, captures: Vec<crate::platform::FrameCaptureRequest>) {
         if let Some(renderer) = self.0.renderer.borrow_mut().as_mut() {
             let requests_pending = {

@@ -908,7 +908,10 @@ impl WgpuPipelines {
                     source: wgpu::ShaderSource::Wgsl(slab_shader_source(
                         "mono_sprites",
                         4,
-                        include_str!("shaders/mono_sprites.wgsl"),
+                        concat!(
+                            include_str!("shaders/mono_sprites.wgsl"),
+                            include_str!("shaders/text_correction.wgsl")
+                        ),
                     )),
                 });
 
@@ -2212,6 +2215,24 @@ fn collect_layer_upload_bytes(
     }
 }
 
+/// How the window corrects the coverage of the glyphs it draws, for code that
+/// draws the same glyphs into its own surface and wants them to match (see
+/// [`TEXT_COVERAGE_WGSL`](crate::TEXT_COVERAGE_WGSL)).
+#[derive(Clone, Copy, Debug)]
+pub struct TextCoverageCorrection {
+    pub gamma_ratios: [f32; 4],
+    pub enhanced_contrast: f32,
+}
+
+/// The correction this process draws text with.
+pub fn text_coverage_correction() -> TextCoverageCorrection {
+    let parameters = RenderingParameters::from_env();
+    TextCoverageCorrection {
+        gamma_ratios: parameters.gamma_ratios,
+        enhanced_contrast: parameters.grayscale_enhanced_contrast,
+    }
+}
+
 impl RenderingParameters {
     fn from_env() -> Self {
         use std::env;
@@ -2332,6 +2353,8 @@ pub struct WgpuRenderer {
     persistent_framebuffer: Option<wgpu::Texture>,
     persistent_framebuffer_view: Option<wgpu::TextureView>,
     pending_frame_captures: Vec<PendingFrameCapture>,
+    /// Regions copied into textures of their own after each frame.
+    texture_exports: crate::texture_export::ExportCopies,
 
     // Backdrop blur texture for capturing framebuffer content
     backdrop_blur_texture: Option<wgpu::Texture>,
@@ -2842,6 +2865,7 @@ impl WgpuRenderer {
             persistent_framebuffer: Some(persistent_framebuffer),
             persistent_framebuffer_view: Some(persistent_framebuffer_view),
             pending_frame_captures: Vec::new(),
+            texture_exports: Default::default(),
             backdrop_blur_texture: Some(backdrop_blur_texture),
             backdrop_blur_texture_view: Some(backdrop_blur_texture_view),
             group_textures,
@@ -5085,6 +5109,11 @@ impl WgpuRenderer {
             }
         }
 
+        let pending_exports = match &self.persistent_framebuffer {
+            Some(frame) => self.texture_exports.record(&self.context.device, &mut command_encoder, frame),
+            None => Vec::new(),
+        };
+
         // Blit persistent framebuffer to swapchain
         if let Some(ref persistent_framebuffer) = self.persistent_framebuffer {
             let extent = wgpu::Extent3d {
@@ -5157,10 +5186,15 @@ impl WgpuRenderer {
         });
 
         log::trace!("Renderer::draw: submitting command buffer");
+        // This and the present use the queue: not while someone has it to
+        // themselves (`WgpuSurfaceHandle::submit_lock`; a headset's calls).
+        // Recursive: a paint callback may already hold it.
+        let queue_use = self.context.gpu_submit_lock.read_recursive();
         {
             wgpui_scope!("wgpui: queue.submit (draw)");
             self.context.queue.submit(Some(command_encoder.finish()));
         }
+        crate::texture_export::ExportCopies::publish(pending_exports);
         for pending in &new_frame_captures {
             let ready = pending.ready.clone();
             pending.buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
@@ -5175,6 +5209,7 @@ impl WgpuRenderer {
                 self.context.queue.present(surface_texture);
             }
         }
+        drop(queue_use);
 
         self.needs_full_redraw = false;
 
@@ -5399,6 +5434,8 @@ impl WgpuRenderer {
             }
         }
 
+        // As in `draw`: the submit and present use the queue.
+        let queue_use = self.context.gpu_submit_lock.read_recursive();
         {
             wgpui_scope!("wgpui: queue.submit (fast blit)");
             self.context.queue.submit(Some(encoder.finish()));
@@ -5407,6 +5444,7 @@ impl WgpuRenderer {
             wgpui_scope!("wgpui: queue.present (fast blit)");
             self.context.queue.present(surface_texture);
         }
+        drop(queue_use);
 
         // Clear redraw flags only for surfaces that presented fresh frames.
         for surface_id in pending_surfaces {
@@ -5617,6 +5655,10 @@ impl WgpuRenderer {
     /// resources), so returning owned clones here is the idiomatic wgpu
     /// pattern, not a meaningful cost.
     #[cfg(feature = "flamegraph")]
+    pub(crate) fn set_texture_exports(&mut self, exports: &[crate::TextureExport]) {
+        self.texture_exports.set_wanted(exports);
+    }
+
     pub(crate) fn gpu_device_and_queue(&self) -> (wgpu::Device, wgpu::Queue) {
         (self.context.device.clone(), self.context.queue.clone())
     }

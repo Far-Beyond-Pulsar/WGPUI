@@ -425,6 +425,9 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_close(&self, callback: Box<dyn FnOnce()>);
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn draw(&self, scene: &Scene, captures: Vec<FrameCaptureRequest>);
+    /// The regions the next [`draw`](Self::draw) copies out as textures
+    /// ([`crate::TextureExport`]); a platform with no GPU frame ignores them.
+    fn set_texture_exports(&self, _exports: &[crate::TextureExport]) {}
     fn present_framebuffer_only(&self);
     fn completed_frame(&self) {}
 

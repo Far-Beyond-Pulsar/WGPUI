@@ -5,6 +5,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::surface_registry::SurfaceRegistry;
 
 /// Creates a device and queue for the adapter selected by WGPUI.
+/// Makes the whole GPU, instance included, for a host whose device something
+/// else must take part in creating (an OpenXR runtime). Given the features the
+/// window needs; `None` to leave the GPU to the usual path, an error to fall
+/// back to it.
+pub type WgpuGpuFactory = Arc<
+    dyn Fn(
+            wgpu::Features,
+        ) -> Option<anyhow::Result<(wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue)>>
+        + Send
+        + Sync,
+>;
+
 pub type WgpuDeviceFactory = Arc<
     dyn Fn(
             &wgpu::Adapter,
@@ -39,6 +51,8 @@ pub struct WgpuOptions {
     /// Customize native device creation, for example to enable video queues.
     /// The factory must satisfy the supplied feature and limit requirements.
     pub device_factory: Option<WgpuDeviceFactory>,
+    /// Tried before everything else ([`WgpuGpuFactory`]).
+    pub gpu_factory: Option<WgpuGpuFactory>,
 }
 
 impl Default for WgpuOptions {
@@ -52,6 +66,7 @@ impl Default for WgpuOptions {
             hardware_ray_queries: false,
             preferred_backends: wgpu::Backends::empty(),
             device_factory: None,
+            gpu_factory: None,
         }
     }
 }
@@ -173,6 +188,29 @@ impl WgpuContext {
                 | wgpu::Features::INDIRECT_FIRST_INSTANCE;
 
             let required_features = wgpui_features | options.additional_features;
+
+            if let Some(factory) = &options.gpu_factory {
+                // What the usual path below also requires.
+                let features = required_features
+                    | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
+                    | wgpu::Features::TIMESTAMP_QUERY
+                    | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+                match factory(features) {
+                    Some(Ok((instance, adapter, device, queue))) => {
+                        return Self::create_buffers(
+                            instance,
+                            adapter,
+                            device,
+                            queue,
+                            options.desired_maximum_frame_latency,
+                        );
+                    }
+                    Some(Err(error)) => {
+                        log::warn!("The host's GPU could not be made, using the usual one: {error:#}")
+                    }
+                    None => {}
+                }
+            }
 
             let adapters = pollster::block_on(instance.enumerate_adapters(options.backends));
 

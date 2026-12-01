@@ -84,6 +84,7 @@ mod subscription;
 mod svg_renderer;
 mod tab_stop;
 mod taffy;
+mod texture_export;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test;
 #[cfg(all(any(test, feature = "test-support"), not(target_family = "wasm")))]
@@ -162,9 +163,11 @@ use key_dispatch::*;
 pub use keymap::*;
 pub use instance::{InstanceKey, ReconcileKey};
 pub use layer::{LayerId, LayerKey, LayerPolicy, LayerTransform};
+pub use texture_export::{ExportedTexture, TextureExport};
 pub use path_builder::*;
 pub use platform::*;
-pub use platform::cross::render_context::{WgpuDeviceFactory, WgpuOptions};
+pub use platform::cross::render_context::{WgpuDeviceFactory, WgpuGpuFactory, WgpuOptions};
+pub use platform::cross::renderer::{text_coverage_correction, TextCoverageCorrection};
 #[cfg(feature = "flamegraph")]
 pub use flamegraph::*;
 #[cfg(feature = "flamegraph")]

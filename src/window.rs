@@ -1553,6 +1553,8 @@ pub(crate) struct Frame {
     pub(crate) hitboxes: Vec<Hitbox>,
     /// `on_frame` effects registered this frame, in the order they ran.
     pub(crate) effects: Vec<FrameEffect>,
+    /// The [`crate::TextureExport`]s whose elements this frame holds.
+    pub(crate) texture_exports: Vec<crate::TextureExport>,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
@@ -1612,6 +1614,7 @@ impl Frame {
             scene: Scene::default(),
             hitboxes: Vec::new(),
             effects: Vec::new(),
+            texture_exports: Vec::new(),
             window_control_hitboxes: Vec::new(),
             deferred_draws: Vec::new(),
             input_handlers: Vec::new(),
@@ -1651,6 +1654,7 @@ impl Frame {
         self.cursor_styles.clear();
         self.hitboxes.clear();
         self.effects.clear();
+        self.texture_exports.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
         self.tab_stops.clear();
@@ -1830,7 +1834,14 @@ pub struct Window {
     /// draw applies exactly where it applies a real platform window's.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) test_frame_sink:
-        Option<Box<dyn FnMut(&crate::Scene) -> (Vec<LayerKey>, Vec<crate::AtlasTextureId>)>>,
+        Option<
+            Box<
+                dyn FnMut(
+                    &crate::Scene,
+                    &[crate::TextureExport],
+                ) -> (Vec<LayerKey>, Vec<crate::AtlasTextureId>),
+            >,
+        >,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) test_pending_rerecords: Vec<LayerKey>,
     #[cfg(any(test, feature = "test-support"))]
@@ -3659,7 +3670,10 @@ impl Window {
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
         #[cfg(any(test, feature = "test-support"))]
         if let Some(sink) = self.test_frame_sink.as_mut() {
-            let (keys, dead_pages) = sink(&self.rendered_frame.scene);
+            let (keys, dead_pages) = sink(
+                &self.rendered_frame.scene,
+                &self.rendered_frame.texture_exports,
+            );
             self.test_pending_rerecords.extend(keys);
             self.test_pending_dead_pages.extend(dead_pages);
         }
@@ -3904,6 +3918,8 @@ impl Window {
             None,
         );
 
+        self.platform_window
+            .set_texture_exports(&self.rendered_frame.texture_exports);
         self.platform_window.draw(
             &self.rendered_frame.scene,
             mem::take(&mut *self.frame_capture_requests.borrow_mut()),
@@ -4428,6 +4444,12 @@ impl Window {
         self.next_frame
             .effects
             .push(FrameEffect { callback, geometry });
+    }
+
+    /// Copy `export`'s region out of this frame. Called from its element's
+    /// `on_frame` effect, which a replayed cached view runs too.
+    pub(crate) fn export_texture(&mut self, export: crate::TextureExport) {
+        self.next_frame.texture_exports.push(export);
     }
 
     /// Re-run the effects a cached subtree registered when it last rendered,
@@ -16652,7 +16674,7 @@ mod headless_layer_flicker {
                     let renderer = renderer.clone();
                     let presented = presented.clone();
                     window.sprite_atlas = atlas.clone();
-                    window.test_frame_sink = Some(Box::new(move |scene| {
+                    window.test_frame_sink = Some(Box::new(move |scene, _| {
                         let mut renderer = renderer.borrow_mut();
                         assert_draw_order(scene);
                         renderer.draw(scene, Vec::new());

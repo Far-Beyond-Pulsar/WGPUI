@@ -169,6 +169,13 @@ impl WgpuSurfaceHandle {
         self.inner.gpu_submit_lock.read()
     }
 
+    /// The lock behind [`submit_guard`](Self::submit_guard), for GPU work on
+    /// this device that has no surface of its own: read it to submit, write
+    /// it to have the queue to yourself among those that do.
+    pub fn submit_lock(&self) -> Arc<parking_lot::RwLock<()>> {
+        self.inner.gpu_submit_lock.clone()
+    }
+
     /// Non-blocking variant for UI paint callbacks. A paint callback must
     /// never wait behind surface reconfiguration: both can be driven by the
     /// compositor, and waiting here can self-deadlock the window. Skipping

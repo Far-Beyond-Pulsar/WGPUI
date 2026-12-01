@@ -52,9 +52,10 @@ impl HeadlessWindow {
                 window.sprite_atlas = atlas;
                 let renderer = renderer.clone();
                 let presented = presented.clone();
-                window.test_frame_sink = Some(Box::new(move |scene| {
+                window.test_frame_sink = Some(Box::new(move |scene, exports| {
                     let mut renderer = renderer.borrow_mut();
                     assert_draw_order(scene);
+                    renderer.set_texture_exports(exports);
                     renderer.draw(scene, Vec::new());
                     *presented.borrow_mut() = renderer.read_back_frame();
                     (renderer.take_rerecord_requests(), renderer.take_dead_page_requests())
@@ -76,6 +77,11 @@ impl HeadlessWindow {
 
     pub fn handle(&self) -> AnyWindowHandle {
         self.handle
+    }
+
+    /// The device and queue the frames are drawn on.
+    pub fn gpu(&self) -> (wgpu::Device, wgpu::Queue) {
+        self.renderer.borrow().gpu_device_and_queue()
     }
 
     /// Device-pixel size of the frames.

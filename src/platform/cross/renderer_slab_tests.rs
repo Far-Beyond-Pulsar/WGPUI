@@ -46,7 +46,14 @@ const SLAB_SHADERS: &[(&str, u32, &str)] = &[
     ("shadows", 2, include_str!("shaders/shadows.wgsl")),
     ("paths", 2, include_str!("shaders/paths.wgsl")),
     ("underlines", 2, include_str!("shaders/underlines.wgsl")),
-    ("mono_sprites", 4, include_str!("shaders/mono_sprites.wgsl")),
+    (
+        "mono_sprites",
+        4,
+        concat!(
+            include_str!("shaders/mono_sprites.wgsl"),
+            include_str!("shaders/text_correction.wgsl")
+        ),
+    ),
     ("poly_sprites", 3, include_str!("shaders/poly_sprites.wgsl")),
 ];
 
