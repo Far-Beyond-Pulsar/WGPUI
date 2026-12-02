@@ -11,6 +11,8 @@ pub mod slab;
 pub mod slab_gpu;
 pub mod surface_registry;
 pub mod text_system;
+#[cfg(not(target_family = "wasm"))]
+mod thread_pool;
 pub mod window;
 #[cfg(target_os = "windows")]
 pub(crate) mod windows_touchpad;
