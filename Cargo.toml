@@ -132,7 +132,6 @@ wgpu = { version = "30", default-features = false, features = [
     "wgsl",
     "fragile-send-sync-non-atomic-wasm",
 ] }
-priority-threadpool = { git = "https://github.com/tristanpoland/priority-threadpool", rev = "bb1ab91" }
 arboard = { version = "3.6.1", features = ["wayland-data-control"] }
 font-kit = { version = "0.14.3", optional = true }
 http_client = { package = "gpui_http_client", version = "0.2.2" }
@@ -153,13 +152,16 @@ util = { package = "gpui_util", version = "0.2.2" }
 util_macros = { package = "gpui_util_macros", version = "0.2.2" }
 usvg = { version = "0.47.0", default-features = false }
 
-# Precision touchpad scrolling (DirectManipulation).
+# Precision touchpad scrolling (DirectManipulation) and the background
+# executor's high-resolution timers.
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_DirectManipulation",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_Threading",
     "Win32_UI_Input_Pointer",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

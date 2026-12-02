@@ -343,8 +343,7 @@ impl BackgroundExecutor {
         // Wrapping the future itself (rather than the `Runnable::run()` call site)
         // instruments background task CPU time uniformly across every dispatch
         // path: the realtime dedicated-thread loop below, the default-priority
-        // path (whose `runnable.run()` call happens inside the external
-        // `priority-threadpool` crate, which we cannot instrument directly), and
+        // path (whose `runnable.run()` call happens on the worker pool), and
         // main-thread-dispatched runnables drained in `platform.rs`. Each
         // `Runnable::run()` performs exactly one `poll()`, so bracketing every
         // poll call is equivalent to timing every `run()` call.

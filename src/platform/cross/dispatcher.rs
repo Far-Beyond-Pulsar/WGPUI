@@ -3,7 +3,7 @@ use std::thread::ThreadId;
 use winit::event_loop::EventLoopProxy;
 
 #[cfg(not(target_family = "wasm"))]
-use priority_threadpool::ThreadPool;
+use super::thread_pool::ThreadPool;
 
 pub enum CrossEvent {
     WakeUp,
@@ -19,7 +19,7 @@ pub struct Dispatcher {
     main_tx: PriorityQueueSender<RunnableVariant>,
     proxy: EventLoopProxy<CrossEvent>,
     #[cfg(not(target_family = "wasm"))]
-    threadpool: ThreadPool<Priority>,
+    threadpool: ThreadPool<RunnableVariant>,
 }
 
 impl Dispatcher {
@@ -32,8 +32,27 @@ impl Dispatcher {
             main_tx,
             proxy,
             #[cfg(not(target_family = "wasm"))]
-            threadpool: ThreadPool::new(num_cpus::get() * 8),
+            threadpool: ThreadPool::new(num_cpus::get() * 8, run_runnable),
         }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn run_runnable(runnable: RunnableVariant) {
+    match runnable {
+        RunnableVariant::Meta(runnable) => runnable.run(),
+        RunnableVariant::Compat(runnable) => runnable.run(),
+    };
+}
+
+/// The pool's queue for `priority`; the first is served first.
+#[cfg(not(target_family = "wasm"))]
+fn lane(priority: Priority) -> usize {
+    match priority {
+        Priority::High => 0,
+        Priority::Medium => 1,
+        Priority::Low => 2,
+        Priority::Realtime(_) => unreachable!("realtime tasks have their own threads"),
     }
 }
 
@@ -49,10 +68,7 @@ impl PlatformDispatcher for Dispatcher {
         priority: Priority,
     ) {
         #[cfg(not(target_family = "wasm"))]
-        match runnable {
-            RunnableVariant::Meta(runnable) => self.threadpool.queue(&priority, runnable),
-            RunnableVariant::Compat(runnable) => self.threadpool.queue(&priority, runnable),
-        }
+        self.threadpool.queue(lane(priority), runnable);
         #[cfg(target_family = "wasm")]
         {
             // On WASM, schedule on the main thread event loop instead of
@@ -75,16 +91,8 @@ impl PlatformDispatcher for Dispatcher {
 
     fn dispatch_after(&self, duration: std::time::Duration, runnable: RunnableVariant) {
         #[cfg(not(target_family = "wasm"))]
-        match runnable {
-            RunnableVariant::Meta(runnable) => {
-                self.threadpool
-                    .queue_delayed(&Priority::Low, duration, runnable);
-            }
-            RunnableVariant::Compat(runnable) => {
-                self.threadpool
-                    .queue_delayed(&Priority::Low, duration, runnable);
-            }
-        }
+        self.threadpool
+            .queue_delayed(lane(Priority::Low), duration, runnable);
         #[cfg(target_family = "wasm")]
         {
             // On WASM, use setTimeout via a JS promise to schedule after delay
@@ -117,20 +125,6 @@ impl PlatformDispatcher for Dispatcher {
             wasm_bindgen_futures::spawn_local(async move {
                 f();
             });
-        }
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl priority_threadpool::Priority for Priority {
-    const COUNT: usize = 3;
-
-    fn index(&self) -> usize {
-        match self {
-            Priority::High => 0,
-            Priority::Medium => 1,
-            Priority::Low => 2,
-            _ => unreachable!(),
         }
     }
 }
