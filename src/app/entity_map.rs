@@ -326,13 +326,7 @@ impl AnyEntity {
             entity_id: id,
             entity_type,
             #[cfg(any(test, feature = "leak-detection"))]
-            handle_id: entity_map
-                .clone()
-                .upgrade()
-                .unwrap()
-                .write()
-                .leak_detector
-                .handle_created(id, Some(type_name)),
+            handle_id: track_handle(&entity_map, id, Some(type_name)),
             entity_map,
         }
     }
@@ -389,13 +383,7 @@ impl Clone for AnyEntity {
             entity_type: self.entity_type,
             entity_map: self.entity_map.clone(),
             #[cfg(any(test, feature = "leak-detection"))]
-            handle_id: self
-                .entity_map
-                .upgrade()
-                .unwrap()
-                .write()
-                .leak_detector
-                .handle_created(self.entity_id, None),
+            handle_id: track_handle(&self.entity_map, self.entity_id, None),
         }
     }
 }
@@ -418,7 +406,9 @@ impl Drop for AnyEntity {
         }
 
         #[cfg(any(test, feature = "leak-detection"))]
-        if let Some(entity_map) = self.entity_map.upgrade() {
+        if self.handle_id != HandleId::UNTRACKED
+            && let Some(entity_map) = self.entity_map.upgrade()
+        {
             entity_map
                 .write()
                 .leak_detector
@@ -670,13 +660,7 @@ impl AnyWeakEntity {
             entity_type: self.entity_type,
             entity_map: self.entity_ref_counts.clone(),
             #[cfg(any(test, feature = "leak-detection"))]
-            handle_id: self
-                .entity_ref_counts
-                .upgrade()
-                .unwrap()
-                .write()
-                .leak_detector
-                .handle_created(self.entity_id, None),
+            handle_id: track_handle(&self.entity_ref_counts, self.entity_id, None),
         })
     }
 
@@ -951,6 +935,33 @@ static LEAK_BACKTRACE: std::sync::LazyLock<bool> =
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub(crate) struct HandleId {
     id: u64,
+}
+
+#[cfg(any(test, feature = "leak-detection"))]
+impl HandleId {
+    /// A handle the leak detector did not record.
+    const UNTRACKED: Self = Self { id: u64::MAX };
+}
+
+/// Records a new handle with the leak detector, in tests and when `LEAK_BACKTRACE` is set. Otherwise
+/// the entity map is not even locked: the feature may be compiled into an application (see
+/// `test_mode`).
+#[cfg(any(test, feature = "leak-detection"))]
+#[track_caller]
+fn track_handle(
+    entity_map: &Weak<RwLock<EntityRefCounts>>,
+    entity_id: EntityId,
+    type_name: Option<&'static str>,
+) -> HandleId {
+    if !crate::test_mode::active() && !*LEAK_BACKTRACE {
+        return HandleId::UNTRACKED;
+    }
+    entity_map
+        .upgrade()
+        .unwrap()
+        .write()
+        .leak_detector
+        .handle_created(entity_id, type_name)
 }
 
 /// Tracks entity handle allocations to detect leaks.
