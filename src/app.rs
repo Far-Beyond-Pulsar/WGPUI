@@ -1468,18 +1468,23 @@ impl App {
                     || format!("wgpui: slow effect: {effect_kind}"),
                 );
             } else {
+                // A test platform never asks for frames, so a test's dirty windows are drawn here. An
+                // application's must not be: drawing without presenting leaves the window clean, and
+                // the platform's next frame then shows nothing new.
                 #[cfg(any(test, feature = "test-support"))]
-                for window in self
-                    .windows
-                    .values()
-                    .filter_map(|window| {
-                        let window = window.as_deref()?;
-                        window.invalidator.is_dirty().then_some(window.handle)
-                    })
-                    .collect::<Vec<_>>()
-                {
-                    self.update_window(window, |_, window, cx| window.draw(cx).clear())
-                        .unwrap();
+                if self.background_executor.dispatcher.as_test().is_some() {
+                    for window in self
+                        .windows
+                        .values()
+                        .filter_map(|window| {
+                            let window = window.as_deref()?;
+                            window.invalidator.is_dirty().then_some(window.handle)
+                        })
+                        .collect::<Vec<_>>()
+                    {
+                        self.update_window(window, |_, window, cx| window.draw(cx).clear())
+                            .unwrap();
+                    }
                 }
 
                 if self.pending_effects.is_empty() {
