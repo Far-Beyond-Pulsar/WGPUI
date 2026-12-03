@@ -759,7 +759,9 @@ pub trait InteractiveElement: Sized {
     /// in the [`crate::VisualTestContext::debug_bounds`] map
     /// This is a noop in release builds
     fn debug_selector(mut self, f: impl FnOnce() -> String) -> Self {
-        self.interactivity().debug_selector = Some(f());
+        if crate::test_mode::active() {
+            self.interactivity().debug_selector = Some(f());
+        }
         self
     }
 

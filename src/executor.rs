@@ -414,9 +414,18 @@ impl BackgroundExecutor {
         future: Fut,
         timeout: Option<Duration>,
     ) -> Result<Fut::Output, impl Future<Output = Fut::Output> + use<Fut>> {
+        self.block_parked(Box::pin(future), timeout)
+    }
+
+    /// Blocks by parking the thread until the future wakes it or the timeout passes.
+    #[cfg(not(target_family = "wasm"))]
+    fn block_parked<Fut: Future>(
+        &self,
+        mut future: std::pin::Pin<Box<Fut>>,
+        timeout: Option<Duration>,
+    ) -> Result<Fut::Output, std::pin::Pin<Box<Fut>>> {
         use crate::time_ext::Instant;
 
-        let mut future = Box::pin(future);
         if timeout == Some(Duration::ZERO) {
             return Err(future);
         }
@@ -467,7 +476,7 @@ impl BackgroundExecutor {
             return Err(future);
         }
         let Some(dispatcher) = self.dispatcher.as_test() else {
-            return Err(future);
+            return self.block_parked(future, timeout);
         };
 
         let mut max_ticks = if timeout.is_some() {
@@ -682,13 +691,15 @@ impl BackgroundExecutor {
     /// How many CPUs are available to the dispatcher.
     pub fn num_cpus(&self) -> usize {
         #[cfg(any(test, feature = "test-support"))]
-        return 4;
+        if self.dispatcher.as_test().is_some() {
+            return 4;
+        }
 
-        #[cfg(all(not(any(test, feature = "test-support")), not(target_family = "wasm")))]
-        return num_cpus::get();
-
+        #[cfg(not(target_family = "wasm"))]
+        let count = num_cpus::get();
         #[cfg(target_family = "wasm")]
-        return 1;
+        let count = 1;
+        count
     }
 
     /// Whether we're on the main thread.

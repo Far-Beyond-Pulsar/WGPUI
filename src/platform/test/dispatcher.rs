@@ -43,6 +43,7 @@ struct TestDispatcherState {
 
 impl TestDispatcher {
     pub fn new(random: StdRng) -> Self {
+        crate::test_mode::enter();
         let state = TestDispatcherState {
             random,
             foreground: HashMap::default(),

@@ -89,6 +89,8 @@ mod texture_export;
 pub mod test;
 #[cfg(all(any(test, feature = "test-support"), not(target_family = "wasm")))]
 pub mod headless;
+#[cfg(any(test, feature = "leak-detection"))]
+mod test_mode;
 mod text_system;
 mod time_ext;
 mod util;
