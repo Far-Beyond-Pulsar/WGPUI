@@ -15,7 +15,8 @@
 //! and Tailwind-like styling that you can use to build your own custom elements. Div is
 //! constructed by combining these two systems into an all-in-one element.
 
-use crate::instance::ElementInstance;
+use crate::instance::{ElementInstance, SiblingSegments};
+use crate::layer::LayerItem;
 use crate::util::ResultExt;
 use crate::{
     AbsoluteLength, Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, Bounds, ClickEvent,
@@ -1548,8 +1549,15 @@ enum ChildReconciliation {
     Contained,
     /// `prepaint` found this child unchanged and skipped its `prepaint`
     /// entirely. `paint` must likewise skip `child.paint` and instead replay
-    /// the retained items and paint range recorded under `key` in `layer`.
-    Reused { layer: LayerKey, key: InstanceKey },
+    /// the items and paint range of the record it validated.
+    ///
+    /// Copied out at prepaint: another element addressed by the same
+    /// `InstanceKey` and painted first overwrites the record with a range into
+    /// the frame being built, which must never index the rendered one.
+    Reused {
+        items: Vec<LayerItem>,
+        paint_range: Range<crate::PaintIndex>,
+    },
     /// `prepaint` ran this child's `prepaint` normally (rebuilding or seeing
     /// it for the first time) and computed everything an `ElementInstance`
     /// needs *except* what only `paint` can observe (`paint_range`, `items`).
@@ -1710,14 +1718,13 @@ impl Element for Div {
                 cx,
                 |style, window, cx| {
                     window.with_text_style(style.text_style().cloned(), |window| {
+                        let mut segments = SiblingSegments::default();
                         child_layout_ids = self
                             .children
                             .iter_mut()
                             .enumerate()
                             .map(|(index, child)| {
-                                let id = child
-                                    .inner_id()
-                                    .unwrap_or(ElementId::InstanceSlot(index as u32));
+                                let id = segments.segment(index, child.inner_id());
                                 let contained_size = containment_window.as_mut().and_then(|w| {
                                     match w.decide(child.inner_estimated_size(window)) {
                                         super::scroll_buffer::ChildContainment::Contained(size) => {
@@ -1985,12 +1992,14 @@ impl Element for Div {
 
                     let mut paint_children = |window: &mut Window| {
                         window.with_element_offset(scroll_offset, |window| {
+                            let mut segments = SiblingSegments::default();
                             for (index, (child, child_layout_id)) in self
                                 .children
                                 .iter_mut()
                                 .zip(request_layout.child_layout_ids.iter().copied())
                                 .enumerate()
                             {
+                                let segment = segments.segment(index, child.inner_id());
                                 if request_layout
                                     .child_contained
                                     .get(index)
@@ -2001,7 +2010,7 @@ impl Element for Div {
                                     continue;
                                 }
                                 child_reconciliation.push(prepaint_reconciled_child(
-                                    index,
+                                    segment,
                                     child,
                                     child_layout_id,
                                     window,
@@ -2437,7 +2446,7 @@ fn warn_unbounded_buffered_refill_once(child_count: usize) {
 /// `InstanceKey`, and gated by `diff_key` equality instead of `dirty_views`
 /// membership.
 fn prepaint_reconciled_child(
-    index: usize,
+    segment: ElementId,
     child: &mut AnyElement,
     child_layout_id: LayoutId,
     window: &mut Window,
@@ -2452,11 +2461,7 @@ fn prepaint_reconciled_child(
         return ChildReconciliation::Untracked;
     }
 
-    let id = child
-        .inner_id()
-        .unwrap_or(ElementId::InstanceSlot(index as u32));
-
-    window.with_instance_slot(id, |window| {
+    window.with_instance_slot(segment, |window| {
         let key = window.current_instance_key();
         // Bounds come from the already-computed Taffy layout — available
         // regardless of whether this child's own `prepaint` runs, since
@@ -2517,9 +2522,10 @@ fn prepaint_reconciled_child(
         if reusable {
             // Re-fetch rather than holding the borrow from `is_some_and`
             // above across the mutation below.
-            let range = window.layers[&layer_key].instances[&key]
-                .prepaint_range
-                .clone();
+            let instance = &window.layers[&layer_key].instances[&key];
+            let range = instance.prepaint_range.clone();
+            let paint_range = instance.paint_range.clone();
+            let items = instance.items.clone();
             crate::render_stats::count("instance: reused");
             let _t = crate::render_stats::scope_stats_only("instance: reuse");
             window.reuse_prepaint(range.clone());
@@ -2527,10 +2533,7 @@ fn prepaint_reconciled_child(
             // reconciliation, for exactly the reason phase 3 introduced them
             // — see `Element::on_frame`'s doc comment.
             window.replay_frame_effects(&range, cx);
-            return ChildReconciliation::Reused {
-                layer: layer_key,
-                key,
-            };
+            return ChildReconciliation::Reused { items, paint_range };
         }
 
         let Some(diff_key) = new_diff_key else {
@@ -2597,24 +2600,8 @@ fn paint_reconciled_child(
             child.paint(window, cx);
         }
         ChildReconciliation::Contained => {}
-        ChildReconciliation::Reused { layer, key } => {
+        ChildReconciliation::Reused { items, paint_range } => {
             crate::render_stats::count("instance: reused (paint)");
-            // The layer record cannot have been evicted since `prepaint` saw
-            // it moments ago in this same draw — eviction only runs once, at
-            // the end of `Window::draw`, after both walks. Handled
-            // defensively rather than with an `expect`, in keeping with this
-            // phase's "a miss is a rebuild, never a crash" discipline: a
-            // vanished entry just paints nothing for this child this frame,
-            // which self-corrects next frame when its `diff_key` no longer
-            // matches anything and it rebuilds.
-            let Some((items, paint_range)) = window
-                .layers
-                .get(&layer)
-                .and_then(|layer| layer.instances.get(&key))
-                .map(|instance| (instance.items.clone(), instance.paint_range.clone()))
-            else {
-                return;
-            };
             window.reuse_paint_except_scene(&paint_range);
             window.replay_instance_items(&items);
         }

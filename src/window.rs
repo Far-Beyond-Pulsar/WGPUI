@@ -13170,6 +13170,129 @@ mod test {
         );
     }
 
+    /// Nested tracked scroll containers over siblings that share an id, the
+    /// shape long Markdown produces ("p", "li", "ul"). Their children sit at
+    /// the same slot, so only the sibling ids can tell their paths apart.
+    struct DuplicateSiblingView {
+        outer: crate::ScrollHandle,
+        inner: crate::ScrollHandle,
+        first_listeners: usize,
+    }
+
+    impl crate::Render for DuplicateSiblingView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let paragraph = |listeners: usize| {
+                crate::div().id("p").w_full().h(px(20.)).child(
+                    crate::div()
+                        .w_full()
+                        .h(px(10.))
+                        .children((0..listeners).map(|_| {
+                            crate::div()
+                                .w(px(1.))
+                                .h(px(1.))
+                                .on_mouse_down(crate::MouseButton::Left, |_, _, _| {})
+                        })),
+                )
+            };
+            crate::div().size_full().child(
+                crate::div()
+                    .id("outer")
+                    .overflow_y_scroll()
+                    .track_scroll(&self.outer)
+                    .absolute()
+                    .left(px(200.))
+                    .top(px(200.))
+                    .w(px(300.))
+                    .h(px(400.))
+                    .child(
+                        crate::div()
+                            .id("inner")
+                            .overflow_y_scroll()
+                            .track_scroll(&self.inner)
+                            .w_full()
+                            .h(px(300.))
+                            .child(paragraph(self.first_listeners))
+                            .child(paragraph(1)),
+                    ),
+            )
+        }
+    }
+
+    fn duplicate_sibling_window(
+        first_listeners: usize,
+        cx: &mut TestAppContext,
+    ) -> crate::WindowHandle<DuplicateSiblingView> {
+        let window = cx.open_window(size(px(800.), px(600.)), move |_, _| DuplicateSiblingView {
+            outer: crate::ScrollHandle::new(),
+            inner: crate::ScrollHandle::new(),
+            first_listeners,
+        });
+        cx.run_until_parked();
+        window
+    }
+
+    /// The layout nodes of the `ElementInstance`s retained by the layer that
+    /// holds both paragraphs.
+    fn paragraph_layouts(
+        window: crate::WindowHandle<DuplicateSiblingView>,
+        cx: &mut TestAppContext,
+    ) -> Vec<crate::LayoutId> {
+        window
+            .update(cx, |_, this, _| {
+                this.layers
+                    .values()
+                    .map(|layer| {
+                        layer
+                            .instances
+                            .values()
+                            .map(|instance| instance.layout)
+                            .collect::<Vec<_>>()
+                    })
+                    .max_by_key(Vec::len)
+                    .unwrap_or_default()
+            })
+            .unwrap()
+    }
+
+    #[gpui::test]
+    fn siblings_sharing_an_id_never_reuse_each_others_record(cx: &mut TestAppContext) {
+        if layers_off() || instances_off() {
+            return;
+        }
+        let window = duplicate_sibling_window(0, cx);
+
+        // The first paragraph's child grows its paint range far past anything
+        // the last frame recorded while the second's stays reusable.
+        for listeners in [50, 50, 0, 80] {
+            window
+                .update(cx, |view, _, cx| {
+                    view.first_listeners = listeners;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+        }
+
+        // Two paragraph children, plus every listener under them.
+        assert_eq!(paragraph_layouts(window, cx).len(), 2 + 80 + 1);
+    }
+
+    #[gpui::test]
+    fn identical_siblings_sharing_an_id_keep_separate_records(cx: &mut TestAppContext) {
+        if layers_off() || instances_off() {
+            return;
+        }
+        let window = duplicate_sibling_window(1, cx);
+        for _ in 0..2 {
+            window.update(cx, |_, _, cx| cx.notify()).unwrap();
+            cx.run_until_parked();
+            let layouts = paragraph_layouts(window, cx);
+            assert_eq!(layouts.len(), 4, "each sibling must retain its own subtree");
+            let distinct: collections::FxHashSet<_> = layouts.iter().collect();
+            assert_eq!(distinct.len(), 4, "no Taffy node may be handed out twice");
+        }
+    }
+
     /// `WGPUI_INSTANCES=0` must reproduce pre-#92 behaviour exactly: no
     /// `ElementInstance` is ever retained, notified or not.
     #[gpui::test]

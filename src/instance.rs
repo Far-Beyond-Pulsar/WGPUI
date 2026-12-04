@@ -90,6 +90,27 @@ impl InstanceKey {
     }
 }
 
+/// Assigns each child of one parent its [`InstanceKey`] path segment: its own
+/// [`ElementId`], or its position if it has none or an earlier sibling already
+/// claimed that id.
+///
+/// Nothing stops two siblings sharing an id, and sharing a segment would hand
+/// both of them, and everything below them, the same keys. Every child must be
+/// passed through in order, in every phase, so the phases agree on the paths.
+#[derive(Default)]
+pub(crate) struct SiblingSegments {
+    claimed: FxHashSet<ElementId>,
+}
+
+impl SiblingSegments {
+    pub(crate) fn segment(&mut self, index: usize, id: Option<ElementId>) -> ElementId {
+        match id {
+            Some(id) if self.claimed.insert(id.clone()) => id,
+            _ => ElementId::InstanceSlot(index as u32),
+        }
+    }
+}
+
 /// A cheap, owned, arena-free fingerprint of one frame's element description,
 /// compared against the previous frame's fingerprint for the same
 /// [`InstanceKey`] to decide whether `prepaint`/`paint` may be skipped.
@@ -236,6 +257,17 @@ mod tests {
             under_a, under_b,
             "the same slot under a different parent is a different instance"
         );
+    }
+
+    #[test]
+    fn a_repeated_sibling_id_falls_back_to_its_position() {
+        let mut segments = SiblingSegments::default();
+        let paragraph = || Some(ElementId::Name("p".into()));
+        let first = segments.segment(0, paragraph());
+        assert_eq!(first, ElementId::Name("p".into()));
+        assert_eq!(segments.segment(1, paragraph()), ElementId::InstanceSlot(1));
+        assert_eq!(segments.segment(2, None), ElementId::InstanceSlot(2));
+        assert_eq!(segments.segment(3, paragraph()), ElementId::InstanceSlot(3));
     }
 
     #[test]
