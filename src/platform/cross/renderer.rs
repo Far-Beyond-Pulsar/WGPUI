@@ -134,6 +134,24 @@ const IMPL_VERTEX_SHADERS: &[&str] = &[
 /// reference must come from this composition step. Each edit asserts exactly
 /// one match — a shader change that drifts past these patterns fails loudly
 /// here instead of silently dropping the translate (or double-applying it).
+/// The size a copy between two window textures can cover: the configured size
+/// cut to what both textures hold. After a resize the swapchain image or the
+/// persistent framebuffer can briefly be a different size from the
+/// configuration, and a copy past a texture's bounds is a validation error
+/// (a panic in this renderer).
+fn common_copy_extent(
+    width: u32,
+    height: u32,
+    source: &wgpu::Texture,
+    destination: &wgpu::Texture,
+) -> wgpu::Extent3d {
+    wgpu::Extent3d {
+        width: width.min(source.width()).min(destination.width()),
+        height: height.min(source.height()).min(destination.height()),
+        depth_or_array_layers: 1,
+    }
+}
+
 fn slab_shader_source(name: &str, group: u32, body: &'static str) -> std::borrow::Cow<'static, str> {
     let mut source = include_str!("shaders/slab_transform.wgsl")
         .replace("{SLAB_TRANSFORM_GROUP}", &group.to_string());
@@ -5116,11 +5134,15 @@ impl WgpuRenderer {
 
         // Blit persistent framebuffer to swapchain
         if let Some(ref persistent_framebuffer) = self.persistent_framebuffer {
-            let extent = wgpu::Extent3d {
-                width: self.surface_configuration.width,
-                height: self.surface_configuration.height,
-                depth_or_array_layers: 1,
-            };
+            // The acquired image can still have the size from before a resize
+            // while the configuration already has the new one: copy only what
+            // both textures hold, or the copy fails validation.
+            let extent = common_copy_extent(
+                self.surface_configuration.width,
+                self.surface_configuration.height,
+                persistent_framebuffer,
+                &frame_texture,
+            );
             command_encoder.copy_texture_to_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: persistent_framebuffer,
@@ -5320,11 +5342,12 @@ impl WgpuRenderer {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::Extent3d {
-                width: self.surface_configuration.width,
-                height: self.surface_configuration.height,
-                depth_or_array_layers: 1,
-            },
+            common_copy_extent(
+                self.surface_configuration.width,
+                self.surface_configuration.height,
+                persistent_framebuffer,
+                &surface_texture.texture,
+            ),
         );
 
         {
