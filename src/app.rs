@@ -63,6 +63,11 @@ mod test_context;
 /// The duration for which futures returned from [Context::on_app_quit] can run before the application fully quits.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
 
+type PathPromptHandlerFn =
+    fn(PathPromptOptions, Box<dyn FnOnce(Option<Vec<PathBuf>>)>, &mut App) -> Result<()>;
+struct PathPromptHandler(PathPromptHandlerFn);
+impl Global for PathPromptHandler {}
+
 /// Temporary(?) wrapper around [`RefCell<App>`] to help us debug any double borrows.
 /// Strongly consider removing after stabilization.
 #[doc(hidden)]
@@ -1311,15 +1316,52 @@ impl App {
         self.platform.path_for_auxiliary_executable(name)
     }
 
-    /// Displays a platform modal for selecting paths.
+    /// Installs the application's path picker for existing-path prompts.
+    pub fn set_path_prompt_handler(
+        &mut self,
+        handler: fn(
+            PathPromptOptions,
+            Box<dyn FnOnce(Option<Vec<PathBuf>>)>,
+            &mut App,
+        ) -> Result<()>,
+    ) {
+        self.set_global(PathPromptHandler(handler));
+    }
+
+    /// Displays a picker for selecting paths.
     ///
     /// When one or more paths are selected, they'll be relayed asynchronously via the returned oneshot channel.
     /// If cancelled, a `None` will be relayed instead.
-    /// May return an error on Linux if the file picker couldn't be opened.
+    /// May return an error if the file picker couldn't be opened.
     pub fn prompt_for_paths(
         &self,
         options: PathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+        if let Some(handler) = self.try_global::<PathPromptHandler>().map(|handler| handler.0) {
+            let (send, receive) = oneshot::channel();
+            self.spawn(async move |cx| {
+                let sender = Rc::new(RefCell::new(Some(send)));
+                let completion = sender.clone();
+                let result = cx.update(|cx| {
+                    handler(
+                        options,
+                        Box::new(move |paths| {
+                            if let Some(send) = completion.borrow_mut().take() {
+                                let _ = send.send(Ok(paths));
+                            }
+                        }),
+                        cx,
+                    )
+                });
+                if let Err(error) = result
+                    && let Some(send) = sender.borrow_mut().take()
+                {
+                    let _ = send.send(Err(error));
+                }
+            })
+            .detach();
+            return receive;
+        }
         self.platform.prompt_for_paths(options)
     }
 
