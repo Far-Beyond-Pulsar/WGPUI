@@ -73,6 +73,7 @@ pub mod ui_frame_signal;
 pub mod ui_work;
 mod scene;
 mod scene_pack;
+mod scroll_gesture;
 mod scroll_momentum;
 pub mod shared_runtime;
 mod shared_string;

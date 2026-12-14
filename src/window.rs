@@ -6,6 +6,7 @@ use crate::scene_pack::{
     FallbackReason, PackedLayer, RecordedSlabPack, SlabPackPiece, first_unsupported_kind,
     pack_layer_items,
 };
+use crate::scroll_gesture::{ScrollGesture, ScrollTarget};
 use crate::time_ext::Instant;
 use crate::util::post_inc;
 use crate::util::{ResultExt, measure};
@@ -1302,6 +1303,7 @@ fn action_instance_discriminator(action: &dyn Action) -> u64 {
 /// A mouse listener entry with a type discriminator for cross-DLL event dispatch.
 pub(crate) struct MouseListenerEntry {
     pub(crate) discriminator: u64,
+    scroll_target: Option<ScrollTarget>,
     pub(crate) listener: AnyMouseListener,
 }
 
@@ -1906,6 +1908,7 @@ pub struct Window {
     pub(crate) needs_present: Rc<Cell<bool>>,
     pub(crate) last_input_timestamp: Rc<Cell<Instant>>,
     /// Follows trackpad gestures for momentum scrolling (#42).
+    scroll_gesture: ScrollGesture,
     scroll_momentum: crate::scroll_momentum::ScrollMomentum,
     /// The coast after a trackpad flick, while it runs.
     scroll_fling: Option<Task<()>>,
@@ -2462,6 +2465,7 @@ impl Window {
             needs_present,
             presented: PresentedFrames::default(),
             last_input_timestamp,
+            scroll_gesture: ScrollGesture::default(),
             scroll_momentum: Default::default(),
             scroll_fling: None,
             dispatching_scroll_step: false,
@@ -7463,17 +7467,57 @@ impl Window {
     /// the listener will be cleared.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
+    #[track_caller]
     pub fn on_mouse_event<Event: MouseEvent>(
         &mut self,
+        listener: impl FnMut(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
+    ) {
+        let location = std::panic::Location::caller();
+        let target = (type_name_hash::<Event>() == type_name_hash::<ScrollWheelEvent>()).then(|| {
+            ScrollTarget::Listener {
+                element: GlobalElementId(Arc::from(&*self.element_id_stack)),
+                location,
+                index: 0,
+            }
+        });
+        self.register_mouse_listener(target, listener);
+    }
+
+    #[track_caller]
+    pub(crate) fn on_element_scroll_event(
+        &mut self,
+        index: usize,
+        listener: impl FnMut(&ScrollWheelEvent, DispatchPhase, &mut Window, &mut App) + 'static,
+    ) {
+        let target = ScrollTarget::Listener {
+            element: GlobalElementId(Arc::from(&*self.element_id_stack)),
+            location: std::panic::Location::caller(),
+            index,
+        };
+        self.register_mouse_listener(Some(target), listener);
+    }
+
+    pub(crate) fn on_scroll_event_for_state<State: Any>(
+        &mut self,
+        state: &Rc<State>,
+        listener: impl FnMut(&ScrollWheelEvent, DispatchPhase, &mut Window, &mut App) + 'static,
+    ) {
+        let state = Rc::downgrade(state);
+        self.register_mouse_listener(Some(ScrollTarget::State(state)), listener);
+    }
+
+    fn register_mouse_listener<Event: MouseEvent>(
+        &mut self,
+        scroll_target: Option<ScrollTarget>,
         mut listener: impl FnMut(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
     ) {
         self.invalidator.debug_assert_paint();
-
         let discriminator = type_name_hash::<Event>();
         self.next_frame
             .mouse_listeners
             .push(Some(MouseListenerEntry {
                 discriminator,
+                scroll_target,
                 listener: Box::new(
                     move |event: &dyn Any,
                           phase: DispatchPhase,
@@ -7704,6 +7748,7 @@ impl Window {
             PlatformInput::MouseDown(mouse_down) => {
                 // A press stops a coasting scroll, as it does on a phone.
                 self.scroll_fling = None;
+                self.scroll_gesture = ScrollGesture::default();
                 if std::env::var_os("GPUI_DEBUG_MOUSE").is_some() {
                     eprintln!(
                         "[WGPUI] dispatch MouseDown @ {:?} click_count={} first_mouse={} active={}",
@@ -7746,10 +7791,12 @@ impl Window {
             PlatformInput::ScrollWheel(scroll_wheel) => {
                 self.mouse_position = scroll_wheel.position;
                 self.modifiers = scroll_wheel.modifiers;
+                let now = cx.background_executor().now();
+                self.scroll_gesture
+                    .begin(&scroll_wheel, now, self.dispatching_scroll_step);
                 if !self.dispatching_scroll_step {
                     // Any new scroll takes over from a coast.
                     self.scroll_fling = None;
-                    let now = cx.background_executor().now();
                     if let Some(fling) = self.scroll_momentum.observe(&scroll_wheel, now) {
                         self.scroll_fling = Some(self.coast(fling, cx));
                     }
@@ -7902,6 +7949,18 @@ impl Window {
             }
         }
 
+        let wheel = event.downcast_ref::<ScrollWheelEvent>();
+        let owner = wheel.and_then(|_| self.scroll_gesture.owner.clone());
+        let can_latch = wheel.is_some_and(ScrollGesture::can_latch);
+        // A zero-delta end event lets other listeners clear transient input state.
+        let ending_without_motion = wheel.is_some_and(|event| {
+            matches!(event.touch_phase, crate::TouchPhase::Cancelled | crate::TouchPhase::Ended)
+                && event.delta.pixel_delta(px(1.)) == Point::default()
+        });
+        let eligible = |entry: &MouseListenerEntry| {
+            entry.discriminator == discriminator
+                && (ending_without_motion || owner.as_ref().is_none_or(|target| entry.scroll_target.as_ref() == Some(target)))
+        };
         let mut mouse_listeners = mem::take(&mut self.rendered_frame.mouse_listeners);
 
         // Capture phase, events bubble from back to front.
@@ -7915,7 +7974,7 @@ impl Window {
             ));
             for entry in &mut mouse_listeners {
                 if let Some(entry) = entry {
-                    if entry.discriminator == discriminator {
+                    if eligible(entry) {
                         // Listeners are anonymous closures; time each one and
                         // surface only the slow ones, named by phase.
                         let t = crate::render_stats::external_timer();
@@ -7926,6 +7985,9 @@ impl Window {
                             || "wgpui: slow mouse listener (capture)".to_string(),
                         );
                         if !cx.propagate_event {
+                            if can_latch && owner.is_none() {
+                                self.scroll_gesture.owner = entry.scroll_target.clone();
+                            }
                             break;
                         }
                     }
@@ -7938,7 +8000,7 @@ impl Window {
             wgpui_scope!("wgpui: mouse listeners: bubble");
             for entry in mouse_listeners.iter_mut().rev() {
                 if let Some(entry) = entry {
-                    if entry.discriminator == discriminator {
+                    if eligible(entry) {
                         let t = crate::render_stats::external_timer();
                         (entry.listener)(event, DispatchPhase::Bubble, self, cx);
                         crate::render_stats::external_record_if_slow(
@@ -7947,6 +8009,9 @@ impl Window {
                             || "wgpui: slow mouse listener (bubble)".to_string(),
                         );
                         if !cx.propagate_event {
+                            if can_latch && owner.is_none() {
+                                self.scroll_gesture.owner = entry.scroll_target.clone();
+                            }
                             break;
                         }
                     }
@@ -7955,6 +8020,9 @@ impl Window {
         }
 
         self.rendered_frame.mouse_listeners = mouse_listeners;
+        if owner.is_some() {
+            cx.stop_propagation();
+        }
 
         if cx.has_active_drag() {
             if event.is::<MouseMoveEvent>() {

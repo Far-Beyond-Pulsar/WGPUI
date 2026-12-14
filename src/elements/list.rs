@@ -11,7 +11,7 @@ use crate::elements::smooth_scroll::{SmoothScrollMode, SmoothScrollState};
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, DispatchPhase, Edges, Element, EntityId,
     FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, IntoElement,
-    Overflow, Pixels, Point, ScrollWheelEvent, Size, Style, StyleRefinement, Styled, Window, point,
+    Overflow, Pixels, Point, Size, Style, StyleRefinement, Styled, Window, point,
     px, size,
 };
 use collections::VecDeque;
@@ -1233,7 +1233,7 @@ impl Element for List {
         let height = bounds.size.height;
         let hitbox_id = prepaint.hitbox.id;
         let layer = prepaint.hitbox.layer;
-        window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+        window.on_scroll_event_for_state(&list_state.0.clone(), move |event, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
                 // Whole-line deltas are wheel notches; fractional lines and
                 // pixel deltas come from precision touchpads.
@@ -1410,7 +1410,7 @@ mod test {
     }
 
     #[gpui::test]
-    fn inner_viewport_consumes_wheel_until_its_boundary(cx: &mut TestAppContext) {
+    fn inner_viewport_keeps_wheel_until_a_new_gesture(cx: &mut TestAppContext) {
         use crate::{
             AppContext, Context, InteractiveElement, IntoElement, ParentElement, Render,
             ScrollHandle, StatefulInteractiveElement, Styled, Window, div, list, point, px, size,
@@ -1464,7 +1464,50 @@ mod test {
             ..Default::default()
         });
         assert_eq!(inner.offset().y, px(-240.));
+        assert_eq!(outer.scroll_px_offset_for_scrollbar().y, px(0.));
+        cx.executor().advance_clock(std::time::Duration::from_millis(200));
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(5.), px(5.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-20.))),
+            ..Default::default()
+        });
         assert_eq!(outer.scroll_px_offset_for_scrollbar().y, px(-20.));
+    }
+
+    #[gpui::test]
+    fn virtual_list_keeps_a_wheel_burst_then_releases_at_its_edge(cx: &mut TestAppContext) {
+        use crate::{AppContext, Context, IntoElement, ParentElement, Render, ScrollHandle,
+            StatefulInteractiveElement, Styled, Window, div, list, point, px, size};
+        let cx = cx.add_empty_window();
+        let inner = super::ListState::new(5, super::ListAlignment::Top, px(20.)).measure_all();
+        inner.set_smooth_scroll_enabled(false);
+        let outer = ScrollHandle::new();
+        struct View(super::ListState, ScrollHandle);
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().id("outer-scroll").size_full().overflow_y_scroll().track_scroll(&self.1)
+                    .child(list(self.0.clone(), |_, _, _| div().h(px(20.)).into_any_element())
+                        .w_full().h(px(60.)).flex_none())
+                    .child(div().h(px(300.)).flex_none())
+            }
+        }
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+            cx.new(|_| View(inner.clone(), outer.clone()))
+        });
+        let wheel = |cx: &mut crate::VisualTestContext, amount| {
+            cx.simulate_event(ScrollWheelEvent {
+                position: point(px(5.), px(5.)),
+                delta: ScrollDelta::Lines(point(0., amount)),
+                ..Default::default()
+            });
+        };
+        wheel(cx, -20.);
+        assert_eq!(inner.scroll_px_offset_for_scrollbar().y, px(-40.));
+        wheel(cx, -1.);
+        assert_eq!(outer.offset().y, px(0.));
+        cx.executor().advance_clock(std::time::Duration::from_millis(200));
+        wheel(cx, -1.);
+        assert!(outer.offset().y < px(0.));
     }
 
     #[gpui::test]

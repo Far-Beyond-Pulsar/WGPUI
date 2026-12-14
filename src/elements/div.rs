@@ -3295,9 +3295,9 @@ impl Interactivity {
             })
         }
 
-        for listener in self.scroll_wheel_listeners.drain(..) {
+        for (index, listener) in self.scroll_wheel_listeners.drain(..).enumerate() {
             let hitbox = hitbox.clone();
-            window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+            window.on_element_scroll_event(index, move |event, phase, window, cx| {
                 listener(event, phase, &hitbox, window, cx);
             })
         }
@@ -3727,7 +3727,7 @@ impl Interactivity {
                 .max(&Default::default());
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
-            window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+            window.on_scroll_event_for_state(&scroll_offset.clone(), move |event, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
@@ -3759,8 +3759,6 @@ impl Interactivity {
                     scroll_offset.y = (scroll_offset.y + delta_y).clamp(-scroll_max.height, px(0.));
                     scroll_offset.x = (scroll_offset.x + delta_x).clamp(-scroll_max.width, px(0.));
                     if *scroll_offset != old_scroll_offset {
-                        // Let an ancestor handle the event only when this viewport
-                        // cannot move. Consuming it twice moves nested panes together.
                         cx.stop_propagation();
                         window.invalidate_scrolled_layer(&hitbox);
                         cx.notify(current_view);
