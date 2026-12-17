@@ -107,6 +107,12 @@ impl ReusedSubtree {
         DispatchNodeId((node_id.0 - self.old_range.start) + self.new_range.start)
     }
 
+    pub fn try_refresh_node_id(&self, node_id: DispatchNodeId) -> Option<DispatchNodeId> {
+        self.old_range
+            .contains(&node_id.0)
+            .then(|| self.refresh_node_id(node_id))
+    }
+
     pub fn contains_focus(&self) -> bool {
         self.contains_focus
     }
@@ -548,6 +554,17 @@ impl DispatchTree {
             });
         }
         (input, to_replay)
+    }
+
+    pub(crate) fn is_in_subtree(&self, node: DispatchNodeId, root: DispatchNodeId) -> bool {
+        let mut current = Some(node);
+        while let Some(id) = current {
+            if id == root {
+                return true;
+            }
+            current = self.nodes.get(id.0).and_then(|node| node.parent);
+        }
+        false
     }
 
     pub fn dispatch_path(&self, target: DispatchNodeId) -> SmallVec<[DispatchNodeId; 32]> {

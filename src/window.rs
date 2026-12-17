@@ -1371,6 +1371,7 @@ impl HitboxId {
 pub struct Hitbox {
     /// A unique identifier for the hitbox.
     pub id: HitboxId,
+    dispatch_node: Option<DispatchNodeId>,
     /// The bounds of the hitbox, in window coordinates: where the element
     /// that inserted it paints and receives mouse events.
     #[deref]
@@ -3391,6 +3392,11 @@ impl Window {
             .unwrap_or(self.rem_size)
     }
 
+    /// Scale for fixed-size controls inside a subtree using `with_rem_size`.
+    pub fn scoped_rem_scale(&self) -> f32 {
+        self.rem_size() / self.rem_size
+    }
+
     /// Sets the size of an em for the base font of the application. Adjusting this value allows the
     /// UI to scale, just like zooming a web page.
     pub fn set_rem_size(&mut self, rem_size: impl Into<Pixels>) {
@@ -4483,11 +4489,6 @@ impl Window {
     }
 
     pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
-        self.next_frame.hitboxes.extend(
-            self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
-                .iter()
-                .cloned(),
-        );
         self.next_frame.tooltip_requests.extend(
             self.rendered_frame.tooltip_requests
                 [range.start.tooltips_index..range.end.tooltips_index]
@@ -4507,6 +4508,21 @@ impl Window {
             range.start.dispatch_tree_index..range.end.dispatch_tree_index,
             &mut self.rendered_frame.dispatch_tree,
             self.focus,
+        );
+
+        let parent_node = self.next_frame.dispatch_tree.active_node_id();
+        self.next_frame.hitboxes.extend(
+            self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
+                .iter()
+                .cloned()
+                .map(|mut hitbox| {
+                    // Some elements record a hitbox directly on the enclosing node.
+                    hitbox.dispatch_node = hitbox
+                        .dispatch_node
+                        .and_then(|node| reused_subtree.try_refresh_node_id(node))
+                        .or(parent_node);
+                    hitbox
+                }),
         );
 
         if reused_subtree.contains_focus() {
@@ -7093,6 +7109,7 @@ impl Window {
         // the form's origin). Only hit testing works in layer space.
         let hitbox = Hitbox {
             id,
+            dispatch_node: self.next_frame.dispatch_tree.active_node_id(),
             bounds,
             content_mask,
             behavior,
@@ -7481,6 +7498,40 @@ impl Window {
             }
         });
         self.register_mouse_listener(target, listener);
+    }
+
+    /// Observe mouse downs outside a hitbox's element subtree, including deferred
+    /// descendants such as popovers. Register this during paint.
+    pub fn on_mouse_down_outside_subtree(
+        &mut self,
+        hitbox: &Hitbox,
+        mut listener: impl FnMut(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) {
+        let scope_id = hitbox.id;
+        self.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            let frame = &window.rendered_frame;
+            let Some(scope) = frame
+                .hitboxes
+                .iter()
+                .rev()
+                .find(|hitbox| hitbox.id == scope_id)
+                .and_then(|hitbox| hitbox.dispatch_node)
+            else {
+                return;
+            };
+            let inside = frame.hitboxes.iter().rev().any(|hitbox| {
+                hitbox.is_hovered(window)
+                    && hitbox
+                        .dispatch_node
+                        .is_some_and(|node| frame.dispatch_tree.is_in_subtree(node, scope))
+            });
+            if !inside {
+                listener(event, window, cx);
+            }
+        });
     }
 
     #[track_caller]
@@ -10220,6 +10271,58 @@ mod test {
         cx.executor().advance_clock(std::time::Duration::from_secs(3));
         cx.run_until_parked();
         assert_eq!(scrolled.get(), at_press, "the press stopped the coast");
+    }
+
+    #[gpui::test]
+    fn outside_mouse_down_ignores_nested_deferred_content(cx: &mut TestAppContext) {
+        struct Overlay(std::rc::Rc<std::cell::Cell<usize>>);
+
+        impl crate::Render for Overlay {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl crate::IntoElement {
+                let dismissals = self.0.clone();
+                crate::div().size_full().child(crate::deferred(
+                    crate::div()
+                        .absolute()
+                        .w(px(40.))
+                        .h(px(40.))
+                        .child(
+                            crate::canvas(
+                                |bounds, window, cx| {
+                                    let hitbox =
+                                        window.insert_hitbox(bounds, crate::HitboxBehavior::BlockMouse);
+                                    let mut popup = crate::div().size_full().occlude().into_any_element();
+                                    popup.layout_as_root(size(px(40.), px(40.)).into(), window, cx);
+                                    window.defer_draw(popup, crate::point(px(60.), px(0.)), 0);
+                                    hitbox
+                                },
+                                move |_, hitbox, window, _| {
+                                    window.on_mouse_down_outside_subtree(&hitbox, {
+                                        let dismissals = dismissals.clone();
+                                        move |_, _, _| dismissals.set(dismissals.get() + 1)
+                                    });
+                                },
+                            )
+                            .size_full(),
+                        ),
+                ))
+            }
+        }
+
+        let dismissals = std::rc::Rc::new(std::cell::Cell::new(0));
+        let window = cx.open_window(size(px(200.), px(100.)), {
+            let dismissals = dismissals.clone();
+            move |_, _| Overlay(dismissals)
+        });
+        cx.run_until_parked();
+        let cx = &mut crate::VisualTestContext::from_window(window.into(), cx);
+        for (x, expected) in [(20., 0), (80., 0), (140., 1)] {
+            cx.simulate_mouse_down(
+                crate::point(px(x), px(20.)),
+                crate::MouseButton::Left,
+                crate::Modifiers::none(),
+            );
+            assert_eq!(dismissals.get(), expected, "click at x={x}");
+        }
     }
 
     struct SelectorLeaf;
