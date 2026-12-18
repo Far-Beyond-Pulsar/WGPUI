@@ -140,6 +140,18 @@ impl TestAppContext {
         )
     }
 
+    /// Load icons and images from `asset_source`, as an application does with
+    /// [`crate::Application::with_assets`]; a test otherwise draws none.
+    pub fn with_assets(self, asset_source: impl crate::AssetSource) -> Self {
+        let source = Arc::new(asset_source);
+        {
+            let mut app = self.app.borrow_mut();
+            app.asset_source = source.clone();
+            app.svg_renderer = crate::SvgRenderer::new(source);
+        }
+        self
+    }
+
     fn build_with_text_system(
         dispatcher: TestDispatcher,
         fn_name: Option<&'static str>,
