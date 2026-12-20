@@ -35,6 +35,7 @@ path = "src/gpui.rs"
 doctest = false
 
 [dependencies]
+native_accesskit = { package = "accesskit", version = "0.21.1" }
 anyhow = "1.0.86"
 async-task = "4.7"
 backtrace = { version = "0.3", optional = true }
@@ -119,6 +120,7 @@ wasm-bindgen = "0.2"
 web-time = "1.0"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+accesskit_winit = "0.29.2"
 clipboard-rs = { version = "0.3.5", default-features = false, features = ["image", "wayland"] }
 device_query = "2.1"
 winit = "0.30.12"
@@ -429,3 +431,7 @@ nonminimal_bool = "allow"
 name = "dll_ui_stress"
 path = "tests/dll_ui_stress.rs"
 required-features = ["test-support"]
+
+[[example]]
+name = "accessible_button"
+path = "examples/learn/accessible_button.rs"

@@ -27,6 +27,8 @@ pub(crate) struct CrossWindowInner {
     /// Declared before the window, so it is torn down while the window exists.
     #[cfg(target_os = "windows")]
     pub(crate) touchpad: RefCell<Option<super::windows_touchpad::Touchpad>>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) accessibility: RefCell<Option<accesskit_winit::Adapter>>,
     pub(crate) winit_window: OnceCell<Arc<winit::window::Window>>,
     /// Owns this window's renderer and swapchain, filed under
     /// `compositor_key`. No renderer until the window has a size, and while a
@@ -85,6 +87,8 @@ pub(crate) struct CrossWindowState {
 
 #[derive(Default)]
 pub(crate) struct Callbacks {
+    pub(crate) on_accessibility_request:
+        Cell<Option<Box<dyn FnMut(crate::accessibility::AccessibilityRequest)>>>,
     pub(crate) on_request_frame: Cell<Option<Box<dyn FnMut(crate::RequestFrameOptions)>>>,
     pub(crate) on_input:
         Cell<Option<Box<dyn FnMut(crate::PlatformInput) -> crate::DispatchEventResult>>>,
@@ -122,6 +126,8 @@ impl CrossWindow {
         Self(Arc::new(CrossWindowInner {
             #[cfg(target_os = "windows")]
             touchpad: RefCell::new(None),
+            #[cfg(not(target_family = "wasm"))]
+            accessibility: RefCell::default(),
             winit_window: OnceCell::new(),
             wgpu_context: RefCell::new(wgpu_context.clone()),
             compositor,
@@ -669,6 +675,24 @@ impl PlatformWindow for CrossWindow {
 
     fn is_fullscreen(&self) -> bool {
         self.window().fullscreen().is_some()
+    }
+
+    fn on_accessibility_request(
+        &self,
+        callback: Box<dyn FnMut(crate::accessibility::AccessibilityRequest)>,
+    ) {
+        self.0
+            .state
+            .callbacks
+            .on_accessibility_request
+            .set(Some(callback));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn update_accessibility(&self, tree: &mut dyn FnMut() -> native_accesskit::TreeUpdate) {
+        if let Some(adapter) = self.0.accessibility.borrow_mut().as_mut() {
+            adapter.update_if_active(tree);
+        }
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(crate::RequestFrameOptions)>) {

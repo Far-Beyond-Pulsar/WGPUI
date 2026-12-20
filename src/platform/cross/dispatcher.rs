@@ -7,6 +7,8 @@ use super::thread_pool::ThreadPool;
 
 pub enum CrossEvent {
     WakeUp,
+    #[cfg(not(target_family = "wasm"))]
+    Accessibility(accesskit_winit::Event),
     #[cfg(target_os = "macos")]
     OpenUrls(Vec<String>),
     SurfacePresent(winit::window::WindowId),
@@ -15,6 +17,13 @@ pub enum CrossEvent {
     /// The threaded compositor has something for the UI thread
     /// (`Compositor::service`).
     Compositor,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl From<accesskit_winit::Event> for CrossEvent {
+    fn from(event: accesskit_winit::Event) -> Self {
+        Self::Accessibility(event)
+    }
 }
 
 pub struct Dispatcher {

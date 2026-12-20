@@ -1106,6 +1106,13 @@ pub trait InteractiveElement: Sized {
 /// A trait for elements that want to use the standard GPUI interactivity features
 /// that require state.
 pub trait StatefulInteractiveElement: InteractiveElement {
+    /// Expose this identified control with the given accessibility role.
+    fn role(mut self, role: crate::Role) -> Self {
+        self.interactivity().accessibility_role = role;
+        self
+    }
+
+
     /// Set this element to focusable.
     fn focusable(mut self) -> Self {
         self.interactivity().focusable = true;
@@ -1627,6 +1634,10 @@ impl ParentElement for Div {
 impl Element for Div {
     type RequestLayoutState = DivFrameState;
     type PrepaintState = DivPrepaintState;
+
+    fn a11y_role(&self) -> Option<crate::Role> {
+        Some(self.interactivity.accessibility_role).filter(|role| *role != crate::Role::None)
+    }
 
     fn write_a11y_info(&self, node: &mut crate::accesskit::Node) {
         if let Some(label) = &self.accessibility_label {
@@ -2666,6 +2677,7 @@ impl IntoElement for Div {
 /// interactivity in the `Div` element.
 #[derive(Default)]
 pub struct Interactivity {
+    pub(crate) accessibility_role: crate::Role,
     /// The element ID of the element. In id is required to support a stateful subset of the interactivity such as on_click.
     pub element_id: Option<ElementId>,
     /// Whether the element was clicked. This will only be present after layout.
@@ -2940,6 +2952,7 @@ impl Interactivity {
             || !self.mouse_up_listeners.is_empty()
             || !self.mouse_down_listeners.is_empty()
             || !self.mouse_move_listeners.is_empty()
+            || self.accessibility_role != crate::Role::None
             || !self.click_listeners.is_empty()
             || !self.scroll_wheel_listeners.is_empty()
             || self.drag_listener.is_some()
@@ -3097,6 +3110,12 @@ impl Interactivity {
                                                 );
                                             }
 
+                                            if let Some(control) = window.next_frame.accessible_controls.last_mut()
+                                                && Some(&control.element) == global_id
+                                            {
+                                                control.focus = self.tracked_focus_handle.clone();
+                                                control.listeners = self.click_listeners.clone();
+                                            }
                                             self.paint_mouse_listeners(
                                                 hitbox,
                                                 element_state.as_mut(),

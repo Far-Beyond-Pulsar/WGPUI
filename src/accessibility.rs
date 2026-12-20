@@ -46,3 +46,159 @@ pub mod accesskit {
         pub fn orientation(&self) -> Option<Orientation> { self.orientation }
     }
 }
+
+use crate::{App, Bounds, ClickEvent, FocusHandle, FocusId, GlobalElementId, Pixels, Window};
+use native_accesskit::{Action, Node, NodeId, Tree, TreeUpdate};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub(crate) enum AccessibilityRequest {
+    InitialTree,
+    Action(native_accesskit::ActionRequest),
+}
+
+const ROOT: NodeId = NodeId(0);
+
+pub(crate) fn next_control_id() -> NodeId {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NodeId(NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+#[derive(Clone)]
+pub(crate) struct AccessibleControl {
+    pub(crate) id: NodeId,
+    pub(crate) role: Role,
+    pub(crate) element: GlobalElementId,
+    pub(crate) metadata: accesskit::Node,
+    pub(crate) bounds: Bounds<Pixels>,
+    pub(crate) focus: Option<FocusHandle>,
+    pub(crate) listeners: Vec<crate::ClickListener>,
+}
+
+impl AccessibleControl {
+    pub(crate) fn perform(&self, action: Action, window: &mut Window, cx: &mut App) {
+        match action {
+            Action::Focus => {
+                if let Some(handle) = &self.focus {
+                    handle.focus(window, cx);
+                }
+            }
+            Action::Click => {
+                let event = ClickEvent::Accessibility(self.bounds);
+                for listener in &self.listeners {
+                    listener(&event, window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn control_tree(
+    controls: &[AccessibleControl],
+    focused: Option<FocusId>,
+    scale: f32,
+) -> TreeUpdate {
+    let mut root = Node::new(native_accesskit::Role::Window);
+    let mut nodes: Vec<(NodeId, Node)> = Vec::with_capacity(controls.len() + 1);
+    let mut focus = ROOT;
+    let mut parents: Vec<(&[crate::ElementId], usize)> = Vec::new();
+    for control in controls {
+        let mut node = Node::new(control.role.into());
+        if let Some(label) = control.metadata.label() {
+            node.set_label(label);
+        }
+        if let Some(role) = control.metadata.role() {
+            node.set_role(match role {
+                accesskit::Role::GenericContainer => native_accesskit::Role::GenericContainer,
+                accesskit::Role::ToggleButton => native_accesskit::Role::Button,
+                accesskit::Role::RadioGroup => native_accesskit::Role::RadioGroup,
+            });
+        }
+        if control.metadata.is_read_only() {
+            node.set_read_only();
+        }
+        if let Some(value) = control.metadata.toggled() {
+            node.set_toggled(match value {
+                accesskit::Toggled::True => native_accesskit::Toggled::True,
+                accesskit::Toggled::False => native_accesskit::Toggled::False,
+                accesskit::Toggled::Mixed => native_accesskit::Toggled::Mixed,
+            });
+        }
+        if let Some(value) = control.metadata.orientation() {
+            node.set_orientation(match value {
+                accesskit::Orientation::Horizontal => native_accesskit::Orientation::Horizontal,
+                accesskit::Orientation::Vertical => native_accesskit::Orientation::Vertical,
+            });
+        }
+        let convert = |p: Pixels| f64::from(p.0 * scale);
+        node.set_bounds(native_accesskit::Rect::new(
+            convert(control.bounds.left()),
+            convert(control.bounds.top()),
+            convert(control.bounds.right()),
+            convert(control.bounds.bottom()),
+        ));
+        if !control.listeners.is_empty() {
+            node.add_action(Action::Click);
+        }
+        if let Some(handle) = &control.focus {
+            node.add_action(Action::Focus);
+            if focused == Some(handle.id) {
+                focus = control.id;
+            }
+        }
+        while parents
+            .last()
+            .is_some_and(|(path, _)| !control.element.0.starts_with(path))
+        {
+            parents.pop();
+        }
+        if let Some((_, index)) = parents.last() {
+            nodes[*index].1.push_child(control.id);
+        } else {
+            root.push_child(control.id);
+        }
+        parents.push((&control.element.0, nodes.len()));
+        nodes.push((control.id, node));
+    }
+    nodes.push((ROOT, root));
+    TreeUpdate {
+        nodes,
+        tree: Some(Tree::new(ROOT)),
+        focus,
+    }
+}
+
+impl From<Role> for native_accesskit::Role {
+    fn from(role: Role) -> Self {
+        match role {
+            Role::None => Self::GenericContainer,
+            Role::Button => Self::Button,
+            Role::Checkbox => Self::CheckBox,
+            Role::Combobox => Self::ComboBox,
+            Role::Dialog => Self::Dialog,
+            Role::Grid => Self::Grid,
+            Role::GridCell => Self::Cell,
+            Role::Heading => Self::Heading,
+            Role::Image => Self::Image,
+            Role::Link => Self::Link,
+            Role::List => Self::List,
+            Role::ListBox => Self::ListBox,
+            Role::ListItem => Self::ListItem,
+            Role::Menu => Self::Menu,
+            Role::MenuItem => Self::MenuItem,
+            Role::ProgressBar => Self::ProgressIndicator,
+            Role::Radio => Self::RadioButton,
+            Role::RadioGroup => Self::RadioGroup,
+            Role::ScrollBar => Self::ScrollBar,
+            Role::SearchBox => Self::SearchInput,
+            Role::Slider => Self::Slider,
+            Role::SpinButton => Self::SpinButton,
+            Role::Tab => Self::Tab,
+            Role::TabList => Self::TabList,
+            Role::TextBox => Self::TextInput,
+            Role::Tree => Self::Tree,
+            Role::TreeItem => Self::TreeItem,
+            Role::Log => Self::Log,
+        }
+    }
+}

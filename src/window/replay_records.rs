@@ -250,7 +250,8 @@ impl PaintIndex {
     /// Like [`PrepaintStateIndex::precedes`], leaving out the scene offset,
     /// which a replay does not carry over.
     fn precedes(&self, other: &Self) -> bool {
-        self.mouse_listeners_index <= other.mouse_listeners_index
+        self.accessible_controls_index <= other.accessible_controls_index
+            && self.mouse_listeners_index <= other.mouse_listeners_index
             && self.input_handlers_index <= other.input_handlers_index
             && self.cursor_styles_index <= other.cursor_styles_index
             && self.accessed_element_states_index <= other.accessed_element_states_index
@@ -265,6 +266,11 @@ impl PaintIndex {
         let shift = |index: usize, from: usize, to: usize| to + (index - from);
         let mut moved = self.clone();
         moved.scene_index = to.scene_index;
+        moved.accessible_controls_index = shift(
+            self.accessible_controls_index,
+            from.accessible_controls_index,
+            to.accessible_controls_index,
+        );
         moved.mouse_listeners_index = shift(
             self.mouse_listeners_index,
             from.mouse_listeners_index,
