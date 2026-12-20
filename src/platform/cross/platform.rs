@@ -65,6 +65,64 @@ use winit::event_loop::ActiveEventLoop;
 /// sets it around each callback).
 type ActiveContext = Rc<Cell<Option<(*const ActiveEventLoop, *mut AppState)>>>;
 
+/// `PULSAR_OFFSCREEN_WINDOWS=1` opens every window far off the desktop, never activated, and
+/// never focuses, raises, maximizes or moves it back, so scripted runs (MCP checks) never come
+/// in front of the user. Screenshots still render.
+pub(crate) fn offscreen_windows() -> bool {
+    static OFFSCREEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFFSCREEN
+        .get_or_init(|| std::env::var_os("PULSAR_OFFSCREEN_WINDOWS").is_some_and(|v| v == "1"))
+}
+
+/// `PULSAR_BACKGROUND_WINDOWS=1` opens every window at its normal place on the desktop but
+/// behind every other window, never activated, so a scripted run never comes in front of the
+/// user, who can still bring it up from the taskbar. Like [`offscreen_windows`], the app never
+/// focuses, raises, maximizes or moves it itself.
+pub(crate) fn background_windows() -> bool {
+    static BACKGROUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BACKGROUND
+        .get_or_init(|| std::env::var_os("PULSAR_BACKGROUND_WINDOWS").is_some_and(|v| v == "1"))
+}
+
+/// Either mode is on: the app must not focus, activate, raise, maximize or move windows.
+pub(crate) fn quiet_windows() -> bool {
+    offscreen_windows() || background_windows()
+}
+
+/// Puts a window at the bottom of the Z order without activating it (Windows only).
+#[cfg(target_os = "windows")]
+fn send_window_to_back(window: &winit::window::Window) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    };
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|handle| handle.as_raw())
+    else {
+        return;
+    };
+    let hwnd = windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut _);
+    if let Err(error) = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_BOTTOM),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    } {
+        log::warn!("Could not send the window behind the others: {error}");
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn send_window_to_back(_window: &winit::window::Window) {}
+
+/// Where [`offscreen_windows`] puts a window: left of any desktop.
+pub(crate) const OFFSCREEN_X: f64 = -20000.0;
+
 fn with_active_context<R>(
     active_context: &ActiveContext,
     f: impl FnOnce(&ActiveEventLoop, &mut AppState) -> R,
@@ -544,6 +602,9 @@ impl Platform for CrossPlatform {
     }
 
     fn activate(&self, ignoring_other_apps: bool) {
+        if quiet_windows() {
+            return;
+        }
         activate_native_app(ignoring_other_apps);
         with_active_context(&self.active_context, |_, app_state| {
             for window in app_state.windows.values() {
@@ -669,6 +730,16 @@ impl Platform for CrossPlatform {
             // On Windows this controls the titlebar + taskbar icon.
             // On macOS, winit only sets the minimised-window thumbnail;
             // we explicitly call `NSApp setApplicationIconImage:` below.
+            if offscreen_windows() {
+                let offscreen =
+                    winit::dpi::LogicalPosition::new(OFFSCREEN_X, window_origin.y.0 as f64);
+                attributes = attributes.with_active(false).with_position(offscreen);
+            } else if background_windows() {
+                // Created hidden, sent to the back, then shown: winit's first show of a window
+                // created inactive is SW_SHOWNOACTIVATE, so it never comes in front.
+                attributes = attributes.with_active(false).with_visible(false);
+            }
+
             if let Some(ref icon) = options.app_icon {
                 match winit::window::Icon::from_rgba(icon.rgba.clone(), icon.width, icon.height) {
                     Ok(winit_icon) => attributes = attributes.with_window_icon(Some(winit_icon)),
@@ -716,7 +787,14 @@ impl Platform for CrossPlatform {
             window.initialize(winit_window);
             app_state.windows.insert(window_id, window.clone());
             app_state.window_handles.insert(window_id, handle);
-            if options.focus {
+            if background_windows() && !offscreen_windows() {
+                send_window_to_back(window.window());
+                if options.show {
+                    window.window().set_visible(true);
+                    send_window_to_back(window.window());
+                }
+            }
+            if options.focus && !quiet_windows() {
                 window.window().focus_window();
             }
             window.window().request_redraw();
