@@ -3,7 +3,8 @@ use gpui::{prelude::*, *};
 struct Buttons {
     activations: usize,
     show_command: bool,
-    focus: FocusHandle,
+    command_focus: FocusHandle,
+    status_focus: FocusHandle,
 }
 
 impl Render for Buttons {
@@ -38,10 +39,11 @@ impl Render for Buttons {
             .p_4()
             .bg(white())
             .text_color(black())
-            .child(button.track_focus(&self.focus))
+            .child(button.track_focus(&self.command_focus))
             .child(
                 div()
                     .id("count")
+                    .track_focus(&self.status_focus)
                     .role(Role::Log)
                     .aria_label(status.clone())
                     .child(status),
@@ -51,18 +53,23 @@ impl Render for Buttons {
 
 fn main() {
     Application::new().run(|cx| {
-        cx.open_window(WindowOptions::default(), |window, cx| {
+        let result = cx.open_window(WindowOptions::default(), |window, cx| {
             cx.new(|cx| {
-                let focus = cx.focus_handle();
-                focus.focus(window, cx);
+                let status_focus = cx.focus_handle();
+                status_focus.focus(window, cx);
                 Buttons {
                     activations: 0,
                     show_command: true,
-                    focus,
+                    command_focus: cx.focus_handle(),
+                    status_focus,
                 }
             })
-        })
-        .expect("open accessibility example");
+        });
+        if let Err(error) = result {
+            eprintln!("Could not open the accessibility example: {error}");
+            cx.quit();
+            return;
+        }
         cx.activate(true);
     });
 }

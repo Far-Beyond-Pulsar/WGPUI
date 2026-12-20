@@ -7,7 +7,7 @@ use super::thread_pool::ThreadPool;
 
 pub enum CrossEvent {
     WakeUp,
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(target_os = "macos")]
     Accessibility(accesskit_winit::Event),
     #[cfg(target_os = "macos")]
     OpenUrls(Vec<String>),
@@ -19,7 +19,7 @@ pub enum CrossEvent {
     Compositor,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(target_os = "macos")]
 impl From<accesskit_winit::Event> for CrossEvent {
     fn from(event: accesskit_winit::Event) -> Self {
         Self::Accessibility(event)

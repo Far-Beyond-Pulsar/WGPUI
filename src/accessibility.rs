@@ -130,12 +130,12 @@ pub(crate) fn control_tree(
                 accesskit::Orientation::Vertical => native_accesskit::Orientation::Vertical,
             });
         }
-        let convert = |p: Pixels| f64::from(p.0 * scale);
+        let physical_coordinate = |coordinate: Pixels| f64::from(coordinate.0 * scale);
         node.set_bounds(native_accesskit::Rect::new(
-            convert(control.bounds.left()),
-            convert(control.bounds.top()),
-            convert(control.bounds.right()),
-            convert(control.bounds.bottom()),
+            physical_coordinate(control.bounds.left()),
+            physical_coordinate(control.bounds.top()),
+            physical_coordinate(control.bounds.right()),
+            physical_coordinate(control.bounds.bottom()),
         ));
         if !control.listeners.is_empty() {
             node.add_action(Action::Click);
@@ -200,5 +200,61 @@ impl From<Role> for native_accesskit::Role {
             Role::TreeItem => Self::TreeItem,
             Role::Log => Self::Log,
         }
+    }
+}
+
+#[cfg(test)]
+mod action_tests {
+    use super::*;
+    use crate::{
+        AnyWindowHandle, Context, IntoElement, Render, TestAppContext, div, prelude::*, px, size,
+    };
+
+    struct RemovableControl(usize);
+
+    impl Render for RemovableControl {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let mut container = div();
+            if self.0 == 0 {
+                container =
+                    container.child(div().id("command").role(crate::Role::Button).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.0 += 1;
+                            cx.notify();
+                        }),
+                    ));
+            }
+            container
+        }
+    }
+
+    #[gpui::test]
+    fn queued_click_cannot_activate_a_removed_control(cx: &mut TestAppContext) {
+        let handle = cx.open_window(size(px(100.), px(100.)), |_, _| RemovableControl(0));
+        cx.run_until_parked();
+        let id = handle
+            .update(cx, |_, window, _| {
+                window.rendered_frame.accessible_controls[0].id
+            })
+            .unwrap();
+        let window_handle: AnyWindowHandle = handle.into();
+        window_handle
+            .update(cx, |_, window, cx| {
+                for _ in 0..2 {
+                    window.dispatch_accessibility_action(
+                        native_accesskit::ActionRequest {
+                            action: native_accesskit::Action::Click,
+                            target: id,
+                            data: None,
+                        },
+                        cx,
+                    );
+                    // Keep both requests in one turn, before the test platform presents a frame.
+                    window.refresh();
+                }
+            })
+            .unwrap();
+        let count = handle.update(cx, |view, _, _| view.0).unwrap();
+        assert_eq!(count, 1);
     }
 }

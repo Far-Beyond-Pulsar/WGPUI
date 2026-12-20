@@ -27,7 +27,7 @@ pub(crate) struct CrossWindowInner {
     /// Declared before the window, so it is torn down while the window exists.
     #[cfg(target_os = "windows")]
     pub(crate) touchpad: RefCell<Option<super::windows_touchpad::Touchpad>>,
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(target_os = "macos")]
     pub(crate) accessibility: RefCell<Option<accesskit_winit::Adapter>>,
     pub(crate) winit_window: OnceCell<Arc<winit::window::Window>>,
     /// Owns this window's renderer and swapchain, filed under
@@ -126,7 +126,7 @@ impl CrossWindow {
         Self(Arc::new(CrossWindowInner {
             #[cfg(target_os = "windows")]
             touchpad: RefCell::new(None),
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(target_os = "macos")]
             accessibility: RefCell::default(),
             winit_window: OnceCell::new(),
             wgpu_context: RefCell::new(wgpu_context.clone()),
@@ -688,7 +688,7 @@ impl PlatformWindow for CrossWindow {
             .set(Some(callback));
     }
 
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(target_os = "macos")]
     fn update_accessibility(&self, tree: &mut dyn FnMut() -> native_accesskit::TreeUpdate) {
         if let Some(adapter) = self.0.accessibility.borrow_mut().as_mut() {
             adapter.update_if_active(tree);

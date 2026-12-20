@@ -2390,15 +2390,7 @@ impl Window {
                             window.publish_accessibility()
                         }
                         crate::accessibility::AccessibilityRequest::Action(request) => {
-                            let target = window
-                                .rendered_frame
-                                .accessible_controls
-                                .iter()
-                                .find(|control| control.id == request.target)
-                                .cloned();
-                            if let Some(control) = target {
-                                control.perform(request.action, window, cx);
-                            }
+                            window.dispatch_accessibility_action(request, cx);
                         }
                     })
                     .log_err();
@@ -2880,6 +2872,27 @@ impl Window {
         const REPLAY_INVALIDATING: Invalidation = Invalidation::LAYOUT.union(Invalidation::HIT);
         !self.nested_view_cache_suppressed
             && !self.window_invalidation.intersects(REPLAY_INVALIDATING)
+    }
+
+    pub(crate) fn dispatch_accessibility_action(
+        &mut self,
+        request: native_accesskit::ActionRequest,
+        cx: &mut App,
+    ) {
+        // A previous request may have removed or rebound the control before presentation.
+        // Refresh the dispatch targets just as keyboard input refreshes its dispatch tree.
+        if self.invalidator.is_dirty() && !self.invalidator.is_display_only() {
+            self.draw(cx).clear();
+        }
+        let target = self
+            .rendered_frame
+            .accessible_controls
+            .iter()
+            .find(|control| control.id == request.target)
+            .cloned();
+        if let Some(control) = target {
+            control.perform(request.action, self, cx);
+        }
     }
 
     fn publish_accessibility(&self) {
