@@ -268,6 +268,72 @@ impl DispatchTree {
         target.modifiers_changed_listeners = mem::take(&mut source.modifiers_changed_listeners);
     }
 
+    /// The index of the node being built, if any.
+    pub fn active_node_index(&self) -> Option<usize> {
+        self.node_stack.last().map(|node| node.0)
+    }
+
+    /// Give the nodes in `range`, built by a prepaint whose paint is being
+    /// replayed, what that paint put on the matching nodes of `old` in
+    /// `source`: key context and key, action and modifier listeners.
+    ///
+    /// Paint attaches those to the nodes prepaint made, so replaying a paint
+    /// over a fresh prepaint leaves the new nodes bare. Pairs by position, and
+    /// only when both ranges hold the same number of nodes; a node that already
+    /// has listeners (moved here by a nested replay) keeps them.
+    pub fn adopt_paint_listeners(
+        &mut self,
+        range: Range<usize>,
+        source: &mut Self,
+        old: Range<usize>,
+    ) {
+        if range.len() != old.len() || range.end > self.nodes.len() || old.end > source.nodes.len()
+        {
+            return;
+        }
+        for (target, source) in self.nodes[range].iter_mut().zip(&mut source.nodes[old]) {
+            let bare = target.key_listeners.is_empty()
+                && target.action_listeners.is_empty()
+                && target.modifiers_changed_listeners.is_empty()
+                && target.context.is_none();
+            if bare {
+                target.key_listeners = mem::take(&mut source.key_listeners);
+                target.action_listeners = mem::take(&mut source.action_listeners);
+                target.modifiers_changed_listeners =
+                    mem::take(&mut source.modifiers_changed_listeners);
+                target.context = source.context.take();
+            }
+        }
+    }
+
+    /// Replace what paint put on the nodes in `range` (key context, key,
+    /// action and modifier listeners) with what it put on `source`'s nodes in
+    /// `source_range`, pairing by position. Returns false, changing nothing,
+    /// when the ranges differ in length.
+    pub fn replace_paint_listeners(
+        &mut self,
+        range: Range<usize>,
+        source: &mut Self,
+        source_range: Range<usize>,
+    ) -> bool {
+        if range.len() != source_range.len()
+            || range.end > self.nodes.len()
+            || source_range.end > source.nodes.len()
+        {
+            return false;
+        }
+        for (target, source) in self.nodes[range]
+            .iter_mut()
+            .zip(&mut source.nodes[source_range])
+        {
+            target.key_listeners = mem::take(&mut source.key_listeners);
+            target.action_listeners = mem::take(&mut source.action_listeners);
+            target.modifiers_changed_listeners = mem::take(&mut source.modifiers_changed_listeners);
+            target.context = source.context.take();
+        }
+        true
+    }
+
     pub fn reuse_subtree(
         &mut self,
         old_range: Range<usize>,
@@ -910,5 +976,27 @@ mod tests {
         });
         cx.simulate_keystrokes("ctrl-b [");
         test.update(cx, |test, _| assert_eq!(test.text.borrow().as_str(), "["))
+    }
+}
+
+#[cfg(test)]
+impl DispatchTree {
+    /// Node count and each node's key context, for comparing two frames.
+    pub(crate) fn oracle_summary(&self) -> (usize, Vec<String>) {
+        (
+            self.nodes.len(),
+            self.nodes
+                .iter()
+                .map(|node| {
+                    format!(
+                        "{:?} keys={} actions={} focus={}",
+                        node.context,
+                        node.key_listeners.len(),
+                        node.action_listeners.len(),
+                        node.focus_id.is_some()
+                    )
+                })
+                .collect(),
+        )
     }
 }

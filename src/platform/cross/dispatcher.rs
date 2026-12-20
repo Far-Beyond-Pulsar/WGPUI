@@ -12,6 +12,9 @@ pub enum CrossEvent {
     SurfacePresent(winit::window::WindowId),
     SingleInstanceActivated,
     CloseWindow(winit::window::WindowId),
+    /// The threaded compositor has something for the UI thread
+    /// (`Compositor::service`).
+    Compositor,
 }
 
 pub struct Dispatcher {

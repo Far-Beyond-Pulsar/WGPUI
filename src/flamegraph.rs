@@ -1983,6 +1983,31 @@ pub fn take_completed_deep_capture() -> Option<DeepCapture> {
     COMPLETED_DEEP_CAPTURE.lock().take()
 }
 
+/// A capture session is process-wide and records every thread, so a test that
+/// starts one cannot share the process with tests that draw windows. In the
+/// shared test process this runs `test` alone in a child process and returns
+/// false; in that child it returns true.
+#[cfg(test)]
+pub(crate) fn run_in_own_process(test: &str) -> bool {
+    const CHILD: &str = "GPUI_ISOLATED_TEST";
+    if std::env::var(CHILD).is_ok_and(|name| name == test) {
+        return true;
+    }
+    let executable = std::env::current_exe().expect("test executable");
+    let output = std::process::Command::new(executable)
+        .args(["--exact", test, "--include-ignored", "--nocapture"])
+        .env(CHILD, test)
+        .output()
+        .expect("spawn the isolated test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "isolated test {test} failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2155,6 +2180,9 @@ mod tests {
 
     #[test]
     fn nesting_and_trace_round_trip() {
+        if !super::run_in_own_process("flamegraph::tests::nesting_and_trace_round_trip") {
+            return;
+        }
         let handle = start_capture(CaptureOptions {
             max_frames: 8,
             capture_gpu: false,

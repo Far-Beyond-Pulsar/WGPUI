@@ -32,8 +32,8 @@
 //! composites it with a single surface draw — see [`Layer::texture_retained`].
 //!
 //! Hitboxes, dispatch nodes, tooltips and shaped text still travel through the
-//! old index-range replay path, which stays until #97 — see
-//! [`Layer::paint_range`].
+//! old index-range replay path, which stays until #97. The ranges belong to the
+//! frame, see `window/replay_records.rs`.
 //!
 //! # Ordering
 //!
@@ -234,17 +234,6 @@ pub(crate) struct Layer {
     /// Empty means the layer has been evicted of content but is still known —
     /// a scrolled-away-and-back panel re-materialises into the same record.
     pub items: Vec<LayerItem>,
-    /// Everything the layer's paint registered *besides* primitives — mouse
-    /// listeners, cursor styles, input handlers, tab stops, shaped text, and
-    /// accessed element state — as an index range into the previous frame.
-    ///
-    /// A composited layer does not run its subtree's paint, and all of that is
-    /// registered during paint. Dropping it would leave a composited panel
-    /// looking correct and silently unclickable, with its element state
-    /// (scroll offsets, focus) garbage-collected out from under it. Primitives
-    /// come from [`Self::items`]; the rest still travels by range until #97
-    /// retires that path.
-    pub paint_range: std::ops::Range<crate::PaintIndex>,
     /// Entities read while the layer last rendered. An invalidation naming any
     /// of these re-renders it.
     pub accessed_entities: FxHashSet<EntityId>,
@@ -274,6 +263,13 @@ pub(crate) struct Layer {
     /// styles are hover-sensitive, a layer under the pointer — or one that was
     /// under it last frame — simply re-renders.
     pub had_mouse: bool,
+    /// The focused element inside the layer when it last rendered, if any.
+    ///
+    /// Focus styles are read during paint and focus is not an entity, so the
+    /// layer re-renders when this differs from [`Self::prepaint_focus`].
+    pub recorded_focus: Option<crate::FocusId>,
+    /// The focused element its subtree's prepaint found this frame.
+    pub prepaint_focus: Option<crate::FocusId>,
     /// A conservative opaque coverage region in window coordinates.
     pub opaque_bounds: Option<Bounds<Pixels>>,
     /// Set when invalidated while visually occluded; content is rebuilt when revealed.
@@ -349,7 +345,6 @@ impl Layer {
         Layer {
             id,
             items: Vec::new(),
-            paint_range: crate::PaintIndex::default()..crate::PaintIndex::default(),
             accessed_entities: FxHashSet::default(),
             content_key: None,
             cache_key: LayerCacheKey::default(),
@@ -359,6 +354,8 @@ impl Layer {
             policy,
             last_visited: frame,
             had_mouse: false,
+            recorded_focus: None,
+            prepaint_focus: None,
             opaque_bounds: None,
             deferred_dirty: false,
             poisoned_bounds: Vec::new(),
@@ -382,7 +379,6 @@ impl Layer {
     pub fn drop_content(&mut self) {
         self.items.clear();
         self.items.shrink_to_fit();
-        self.paint_range = crate::PaintIndex::default()..crate::PaintIndex::default();
         self.needs = Invalidation::all();
         self.deferred_dirty = false;
         // Coverage describes the dropped content; kept, it would keep culling

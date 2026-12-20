@@ -1344,6 +1344,11 @@ mod tests {
     /// `GpuSpan` timestamps.
     #[test]
     fn gpu_query_manager_records_cpu_submit_and_fence_observed_instants() {
+        if !flamegraph::run_in_own_process(
+            "flamegraph_gpu::tests::gpu_query_manager_records_cpu_submit_and_fence_observed_instants",
+        ) {
+            return;
+        }
         let required = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
         let Some((device, queue)) = create_headless_device_with_features(required) else {
             eprintln!(

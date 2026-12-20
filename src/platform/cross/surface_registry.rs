@@ -411,17 +411,6 @@ impl SurfaceRegistry {
         }
     }
 
-    /// Get all surfaces that have pending redraws.
-    /// Used by the fast blit path to check which surfaces need updating.
-    pub fn get_pending_surfaces(&self) -> Vec<SurfaceId> {
-        let surfaces = self.lock_surfaces();
-        surfaces
-            .iter()
-            .filter(|(_, tb)| tb.redraw_pending.load(Ordering::Relaxed))
-            .map(|(id, _)| *id)
-            .collect()
-    }
-
     /// Sum of every registered surface's three triple-buffered textures
     /// (Phase 3 of the profiling epic, issue #59). A poisoned lock (some
     /// other thread already panicked while holding it) is treated as

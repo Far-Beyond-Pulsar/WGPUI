@@ -36,6 +36,15 @@
 //! `GPUI_STRESS_SECONDS=1800 cargo test --release --features test-support --test dll_ui_stress -- --ignored --nocapture`
 //! `GPUI_STRESS_TRACE_ONLY=1` prints every checkpoint and which allocation
 //! sizes changed, without asserting.
+//!
+//! Compiled out when `std` is linked dynamically (`-C prefer-dynamic`, the
+//! repository default; `gpui_dynamic_std` from `build.rs`): `std` then
+//! allocates from its own heap, not through this binary's tagged allocator,
+//! and the first such block it frees aborts the process. Run with static
+//! `std`, for example `RUSTFLAGS="-C target-feature=+crt-static"` and a
+//! scratch `CARGO_TARGET_DIR`.
+
+#![cfg(not(gpui_dynamic_std))]
 
 #[path = "support/content_rng.rs"]
 mod content_rng;

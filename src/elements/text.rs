@@ -381,7 +381,7 @@ struct TextLayoutInner {
 
 impl TextLayout {
     fn layout(
-        &self,
+        &mut self,
         text: SharedString,
         runs: Option<Vec<TextRun>>,
         diff_key: Option<&dyn ReconcileKey>,
@@ -399,9 +399,8 @@ impl TextLayout {
         } else {
             vec![text_style.to_run(text.len())]
         };
-        window.request_measured_layout_or_reuse(diff_key, Default::default(), {
-            let element_state = self.clone();
-
+        let element_state = self.clone();
+        window.request_measured_layout_or_reuse(diff_key, Default::default(), self, {
             move |known_dimensions, available_space, window, cx| {
                 let wrap_width = if text_style.white_space == WhiteSpace::Normal {
                     known_dimensions.width.or(match available_space.width {

@@ -30,6 +30,9 @@ pub struct TaffyLayoutEngine {
     taffy: TaffyTree<NodeContext>,
     absolute_layout_bounds: FxHashMap<LayoutId, Bounds<Pixels>>,
     computed_layouts: FxHashSet<LayoutId>,
+    /// Per-element state a measure closure writes into, kept with its node so
+    /// that an element reusing the node shares it.
+    measured_state: FxHashMap<LayoutId, Box<dyn std::any::Any>>,
     layout_bounds_scratch_space: Vec<LayoutId>,
     /// Every node currently live in `taffy`, whether or not it has been
     /// touched this frame yet (#93). Maintained alongside every insertion and
@@ -78,6 +81,7 @@ impl TaffyLayoutEngine {
             taffy,
             absolute_layout_bounds: FxHashMap::default(),
             computed_layouts: FxHashSet::default(),
+            measured_state: FxHashMap::default(),
             layout_bounds_scratch_space: Vec::new(),
             live_nodes: FxHashSet::default(),
             touched_this_frame: FxHashSet::default(),
@@ -91,6 +95,7 @@ impl TaffyLayoutEngine {
         self.taffy.clear();
         self.absolute_layout_bounds.clear();
         self.computed_layouts.clear();
+        self.measured_state.clear();
         self.live_nodes.clear();
         self.touched_this_frame.clear();
     }
@@ -111,6 +116,17 @@ impl TaffyLayoutEngine {
                 .expect(EXPECT_MESSAGE)
                 .into()
         } else {
+            // A reused child still hangs under last frame's parent. Taffy would
+            // then list it under both, and sweeping the old one would clear the
+            // child's link to the new one and, once the child is gone too,
+            // panic on the stale entry. Detach it first.
+            for child in children {
+                if let Some(parent) = self.taffy.parent(child.0) {
+                    self.taffy
+                        .remove_child(parent, child.0)
+                        .expect(EXPECT_MESSAGE);
+                }
+            }
             self.taffy
                 // This is safe because LayoutId is repr(transparent) to taffy::tree::NodeId.
                 .new_with_children(taffy_style, LayoutId::to_taffy_slice(children))
@@ -167,6 +183,14 @@ impl TaffyLayoutEngine {
         true
     }
 
+    pub fn set_measured_state(&mut self, id: LayoutId, state: Box<dyn std::any::Any>) {
+        self.measured_state.insert(id, state);
+    }
+
+    pub fn measured_state(&self, id: LayoutId) -> Option<&dyn std::any::Any> {
+        self.measured_state.get(&id).map(|state| state.as_ref())
+    }
+
     /// Remove every node that was not touched this frame — replacing the
     /// unconditional [`Self::clear`] call `Window::draw` used to make (#93).
     ///
@@ -201,6 +225,7 @@ impl TaffyLayoutEngine {
             self.taffy.remove((*id).into()).ok();
             self.absolute_layout_bounds.remove(id);
             self.computed_layouts.remove(id);
+            self.measured_state.remove(id);
             self.live_nodes.remove(id);
         }
         self.touched_this_frame.clear();
@@ -251,6 +276,7 @@ impl TaffyLayoutEngine {
 
         // Wall time of Taffy's whole pass, measure callbacks included; the
         // callbacks alone are `taffy: measure`, so the difference is pure Taffy.
+        crate::render_stats::count("taffy: layout computes");
         let _compute_scope = crate::render_stats::scope_stats_only("taffy: compute layout");
         self.taffy
             .compute_layout_with_measure(
@@ -698,6 +724,27 @@ mod tests {
 
     use super::*;
     use crate::{Style, px};
+
+    #[test]
+    fn a_reused_child_adopted_by_a_new_parent_survives_the_old_parents_sweep() {
+        let mut engine = TaffyLayoutEngine::new();
+        let child = engine.request_layout(Style::default(), px(16.), 1., &[]);
+        engine.request_layout(Style::default(), px(16.), 1., &[child]);
+        engine.end_frame();
+
+        assert!(engine.reuse(child));
+        let parent = engine.request_layout(Style::default(), px(16.), 1., &[child]);
+        engine.end_frame();
+        assert_eq!(
+            engine.taffy.parent(child.0),
+            Some(parent.0),
+            "sweeping the old parent unhooked the child from the new one"
+        );
+
+        // Sweeping both at once must not trip over a stale child list.
+        engine.end_frame();
+        assert_eq!(engine.live_node_count(), 0);
+    }
 
     #[test]
     fn sweeping_a_measured_node_drops_its_measure_closure() {

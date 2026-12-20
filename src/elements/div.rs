@@ -1555,12 +1555,14 @@ enum ChildReconciliation {
     /// `InstanceKey` and painted first overwrites the record with a range into
     /// the frame being built, which must never index the rendered one.
     Reused {
+        layer: LayerKey,
+        key: InstanceKey,
         items: Vec<LayerItem>,
         paint_range: Range<crate::PaintIndex>,
     },
     /// `prepaint` ran this child's `prepaint` normally (rebuilding or seeing
     /// it for the first time) and computed everything an `ElementInstance`
-    /// needs *except* what only `paint` can observe (`paint_range`, `items`).
+    /// needs *except* what only `paint` can observe (`items`).
     ///
     /// Carried by value rather than written into `Layer::instances` at
     /// prepaint time, because the `Layer` record itself may not exist yet: it
@@ -1577,7 +1579,6 @@ enum ChildReconciliation {
         diff_key: Box<dyn ReconcileKey>,
         bounds: Bounds<Pixels>,
         content_mask: ContentMask<Pixels>,
-        prepaint_range: Range<crate::PrepaintStateIndex>,
         accessed_entities: FxHashSet<EntityId>,
         /// This child's own Taffy node for this frame (#93) — whatever
         /// `request_layout.child_layout_ids[i]` already resolved to, whether
@@ -2484,56 +2485,57 @@ fn prepaint_reconciled_child(
         }
 
         let mut reject_reason = RejectReason::NoRetainedInstance;
-        let reusable = new_diff_key.as_ref().is_some_and(|new_key| {
-            let Some(retained) = window
+        let reusable = new_diff_key.as_ref().and_then(|new_key| {
+            let retained = window
                 .layers
                 .get(&layer_key)
-                .and_then(|layer| layer.instances.get(&key))
-            else {
-                return false;
-            };
+                .and_then(|layer| layer.instances.get(&key))?;
             if new_key.compare(retained.diff_key.as_ref()) != Invalidation::empty() {
                 reject_reason = RejectReason::DiffKeyChanged;
-                return false;
+                return None;
             }
             // No partial-translate reuse in this phase — an exact match only,
             // same as `AnyViewState::cache_key.bounds`.
             if retained.bounds != bounds || retained.content_mask != content_mask {
                 reject_reason = RejectReason::BoundsOrMaskChanged;
-                return false;
+                return None;
             }
             if window.accessed_entity_invalidated(&retained.accessed_entities) {
                 reject_reason = RejectReason::DependencyChanged;
-                return false;
+                return None;
             }
-            // Bounds-checked the same way `AnyView::prepaint` checks
-            // `AnyViewState`'s ranges before committing to reuse — a stale
-            // range is a rebuild, never a crash.
-            if window
-                .invalid_reuse_range(&retained.prepaint_range, &retained.paint_range)
-                .is_some()
-            {
+            // Last frame must still hold this instance's ranges, and they are
+            // bounds-checked the same way `AnyView::prepaint` checks a view's —
+            // otherwise it is a rebuild, never a crash.
+            let ranges = window
+                .instance_ranges(layer_key, key)
+                .filter(|(prepaint, paint)| window.invalid_reuse_range(prepaint, paint).is_none());
+            if ranges.is_none() {
                 reject_reason = RejectReason::StaleRange;
-                return false;
             }
-            true
+            ranges.map(|ranges| (ranges, retained.items.clone()))
         });
 
-        if reusable {
-            // Re-fetch rather than holding the borrow from `is_some_and`
-            // above across the mutation below.
-            let instance = &window.layers[&layer_key].instances[&key];
-            let range = instance.prepaint_range.clone();
-            let paint_range = instance.paint_range.clone();
-            let items = instance.items.clone();
+        if let Some(((range, paint_range), items)) = reusable {
             crate::render_stats::count("instance: reused");
             let _t = crate::render_stats::scope_stats_only("instance: reuse");
+            let prepaint_start = window.prepaint_index();
             window.reuse_prepaint(range.clone());
             // `on_frame` effects must keep firing every frame regardless of
-            // reconciliation, for exactly the reason phase 3 introduced them
-            // — see `Element::on_frame`'s doc comment.
-            window.replay_frame_effects(&range, cx);
-            return ChildReconciliation::Reused { items, paint_range };
+            // reconciliation, for exactly the reason phase 3 introduced them —
+            // see `Element::on_frame`'s doc comment. Not inside an isolated
+            // view re-rendered in place: the walk that follows replays them.
+            if !window.isolated_rerendering {
+                window.replay_frame_effects(&range, cx);
+            }
+            let prepaint_end = window.prepaint_index();
+            window.record_instance_prepaint(layer_key, key, prepaint_start..prepaint_end);
+            return ChildReconciliation::Reused {
+                layer: layer_key,
+                key,
+                items,
+                paint_range,
+            };
         }
 
         let Some(diff_key) = new_diff_key else {
@@ -2569,6 +2571,7 @@ fn prepaint_reconciled_child(
             child.prepaint(window, cx);
         });
         let prepaint_end = window.prepaint_index();
+        window.record_instance_prepaint(layer_key, key, prepaint_start..prepaint_end);
 
         // Not written into `layer.instances` here — see `ChildReconciliation::Rebuilt`'s
         // doc comment for why that has to wait for `paint`.
@@ -2578,7 +2581,6 @@ fn prepaint_reconciled_child(
             diff_key,
             bounds,
             content_mask,
-            prepaint_range: prepaint_start..prepaint_end,
             accessed_entities,
             layout: child_layout_id,
         }
@@ -2600,10 +2602,18 @@ fn paint_reconciled_child(
             child.paint(window, cx);
         }
         ChildReconciliation::Contained => {}
-        ChildReconciliation::Reused { items, paint_range } => {
+        ChildReconciliation::Reused {
+            layer,
+            key,
+            items,
+            paint_range,
+        } => {
             crate::render_stats::count("instance: reused (paint)");
+            let paint_start = window.paint_index();
             window.reuse_paint_except_scene(&paint_range);
             window.replay_instance_items(&items);
+            let paint_end = window.paint_index();
+            window.record_instance_paint(layer, key, paint_start..paint_end);
         }
         ChildReconciliation::Rebuilt {
             layer,
@@ -2611,7 +2621,6 @@ fn paint_reconciled_child(
             diff_key,
             bounds,
             content_mask,
-            prepaint_range,
             accessed_entities,
             layout,
         } => {
@@ -2621,6 +2630,7 @@ fn paint_reconciled_child(
             let paint_end = window.paint_index();
             let items_end = window.captured_len();
             let items = window.captured_slice(items_start..items_end);
+            window.record_instance_paint(layer, key, paint_start..paint_end);
 
             // The `Layer` record is guaranteed to exist by now: this whole
             // child walk is nested inside the `record_layer` call that
@@ -2634,8 +2644,6 @@ fn paint_reconciled_child(
                         diff_key,
                         bounds,
                         content_mask,
-                        prepaint_range,
-                        paint_range: paint_start..paint_end,
                         items,
                         accessed_entities,
                         layout,

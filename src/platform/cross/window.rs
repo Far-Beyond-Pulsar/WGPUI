@@ -1,7 +1,12 @@
 use crate::{
     platform::cross::{
-        atlas::WgpuAtlas, dispatcher::CrossEvent, platform::CrossDisplay,
-        render_context::WgpuContext, renderer::WgpuRenderer, resize_detector::ResizeDetector,
+        atlas::WgpuAtlas,
+        compositor::{Compositor, CompositorTarget, WindowKey},
+        dispatcher::CrossEvent,
+        platform::CrossDisplay,
+        render_context::WgpuContext,
+        renderer::WgpuRenderer,
+        resize_detector::ResizeDetector,
     },
     Bounds, Capslock, Decorations, Modifiers, Pixels, PlatformInputHandler, PlatformWindow, Point,
     ResizeEdge, Size, WgpuSurfaceHandle, WindowAppearance, WindowBackgroundAppearance,
@@ -23,15 +28,28 @@ pub(crate) struct CrossWindowInner {
     #[cfg(target_os = "windows")]
     pub(crate) touchpad: RefCell<Option<super::windows_touchpad::Touchpad>>,
     pub(crate) winit_window: OnceCell<Arc<winit::window::Window>>,
-    /// `None` until the window has a size, and while a lost device's
-    /// replacement could not be made yet.
-    pub(crate) renderer: RefCell<Option<WgpuRenderer>>,
+    /// Owns this window's renderer and swapchain, filed under
+    /// `compositor_key`. No renderer until the window has a size, and while a
+    /// lost device's replacement could not be made yet.
+    pub(crate) compositor: Compositor,
+    pub(crate) compositor_key: WindowKey,
     /// Replaced, with the renderer and the atlas's pages, when the device is
     /// lost ([`CrossWindow::rebuild_on`]).
     pub(crate) wgpu_context: RefCell<Arc<WgpuContext>>,
     pub(crate) sprite_atlas: Arc<WgpuAtlas>,
     pub(crate) event_loop_proxy: EventLoopProxy<CrossEvent>,
     pub(crate) state: CrossWindowState,
+    /// Threaded compositor: the next draw bypasses cached views, as the
+    /// inline driver's `needs_full_redraw` makes it after a resize. Cleared
+    /// when a frame is submitted.
+    pub(crate) force_next_draw: Cell<bool>,
+}
+
+impl Drop for CrossWindowInner {
+    fn drop(&mut self) {
+        // The swapchain goes before the window it belongs to.
+        self.compositor.remove(self.compositor_key);
+    }
 }
 
 /// Tracks the IME preedit lifecycle until its commit arrives.
@@ -98,17 +116,106 @@ impl CrossWindow {
     pub(crate) fn new(
         wgpu_context: Arc<WgpuContext>,
         event_loop_proxy: EventLoopProxy<CrossEvent>,
+        compositor: Compositor,
     ) -> Self {
+        let compositor_key = compositor.new_key();
         Self(Arc::new(CrossWindowInner {
             #[cfg(target_os = "windows")]
             touchpad: RefCell::new(None),
             winit_window: OnceCell::new(),
             wgpu_context: RefCell::new(wgpu_context.clone()),
-            renderer: RefCell::new(None),
+            compositor,
+            compositor_key,
             sprite_atlas: Arc::new(WgpuAtlas::new(wgpu_context.clone())),
             event_loop_proxy,
             state: CrossWindowState::default(),
+            force_next_draw: Cell::new(false),
         }))
+    }
+
+    /// A renderer for this window on `context`. With the threaded compositor
+    /// its swapchain is configured on the compositor thread.
+    pub(crate) fn make_renderer(
+        &self,
+        context: Arc<WgpuContext>,
+        width: u32,
+        height: u32,
+    ) -> anyhow::Result<WgpuRenderer> {
+        let window = self.window().clone();
+        let atlas = self.0.sprite_atlas.clone();
+        if self.0.compositor.is_threaded() {
+            WgpuRenderer::new_unconfigured(context, window, atlas, width, height, 4)
+        } else {
+            WgpuRenderer::new(context, window, atlas, width, height, 4)
+        }
+    }
+
+    /// Whether the next draw must bypass cached views: the renderer's last
+    /// frame did not complete or its swapchain changed.
+    pub(crate) fn force_render(&self) -> bool {
+        self.0.force_next_draw.get()
+            || self.0.compositor.needs_full_redraw(self.0.compositor_key)
+    }
+
+    /// Whether the window may build a frame now (credit pacing).
+    pub(crate) fn frame_credit(&self) -> bool {
+        self.0.compositor.frame_credit(self.0.compositor_key)
+    }
+
+    /// The window's client area changed to `size` (physical, non-zero).
+    pub(crate) fn resized(&self, size: winit::dpi::PhysicalSize<u32>) {
+        let key = self.0.compositor_key;
+        if self.0.compositor.resize(key, (size.width, size.height)) {
+            if self.0.compositor.is_threaded() {
+                self.0.force_next_draw.set(true);
+            }
+            return;
+        }
+        // No renderer yet (a 0x0 canvas at start on the web, or one dropped
+        // by the compositor): make it now.
+        let context = self.0.wgpu_context.borrow().clone();
+        match self.make_renderer(context, size.width, size.height) {
+            Ok(renderer) => {
+                self.set_renderer(renderer);
+                self.0.force_next_draw.set(self.0.compositor.is_threaded());
+            }
+            Err(error) => log::error!("Failed to create renderer from resize: {error:#}"),
+        }
+    }
+
+    /// The compositor dropped this window's renderer (its swapchain was lost,
+    /// or a compositor panic under `WGPUI_COMPOSITOR_PANIC=rebuild`): make a
+    /// new one and draw everything again.
+    pub(crate) fn rebuild_renderer(&self) {
+        let context = self.0.wgpu_context.borrow().clone();
+        let size = self.window().inner_size();
+        if size.width > 0 && size.height > 0 {
+            match self.make_renderer(context, size.width, size.height) {
+                Ok(renderer) => self.set_renderer(renderer),
+                Err(error) => {
+                    log::error!("No renderer for the window yet: {error:#}");
+                    return;
+                }
+            }
+        }
+        self.0.force_next_draw.set(true);
+        self.refresh_all_views(size);
+    }
+
+    /// Refresh every view, through the resize callback.
+    fn refresh_all_views(&self, size: winit::dpi::PhysicalSize<u32>) {
+        let scale_factor = self.window().scale_factor() as f32;
+        let logical = crate::Size {
+            width: crate::Pixels(size.width as f32 / scale_factor),
+            height: crate::Pixels(size.height as f32 / scale_factor),
+        };
+        self.0
+            .state
+            .callbacks
+            .invoke_mut(&self.0.state.callbacks.on_resize, |callback| {
+                callback(logical, scale_factor)
+            });
+        self.window().request_redraw();
     }
 
     /// Read the precision touchpad through DirectManipulation. Without it the
@@ -212,19 +319,28 @@ impl CrossWindow {
         }
 
         if initial_size.width > 0 && initial_size.height > 0 {
-            let renderer = WgpuRenderer::new(
-                self.0.wgpu_context.borrow().clone(),
-                self.window().clone(),
-                self.0.sprite_atlas.clone(),
-                initial_size.width,
-                initial_size.height,
-                4,
-            )
-            .expect("Failed to create renderer");
+            let context = self.0.wgpu_context.borrow().clone();
+            let renderer = self
+                .make_renderer(context, initial_size.width, initial_size.height)
+                .expect("Failed to create renderer");
 
-            *self.0.renderer.borrow_mut() = Some(renderer);
+            self.set_renderer(renderer);
             self.window().request_redraw();
         }
+    }
+
+    /// Give the window's compositor target `renderer` (and its swapchain),
+    /// dropping any it had first.
+    pub(crate) fn set_renderer(&self, renderer: WgpuRenderer) {
+        self.0.compositor.set_renderer(self.0.compositor_key, renderer);
+    }
+
+    /// Run `f` on this window's compositor target; `None` while it has none.
+    pub(crate) fn with_compositor<R>(
+        &self,
+        f: impl FnOnce(&mut CompositorTarget) -> R,
+    ) -> Option<R> {
+        self.0.compositor.with_target(self.0.compositor_key, f)
     }
 
     /// Move this window onto `context`'s device after the old one was lost:
@@ -233,40 +349,23 @@ impl CrossWindow {
     /// If no renderer can be made yet, the next resize makes one.
     pub(crate) fn rebuild_on(&self, context: Arc<WgpuContext>) {
         // The old swapchain goes first: a window holds one at a time.
-        drop(self.0.renderer.borrow_mut().take());
+        self.0.compositor.remove(self.0.compositor_key);
         *self.0.wgpu_context.borrow_mut() = context.clone();
         self.0.sprite_atlas.reset(context.clone());
 
         let size = self.window().inner_size();
         if size.width > 0 && size.height > 0 {
-            match WgpuRenderer::new(
-                context,
-                self.window().clone(),
-                self.0.sprite_atlas.clone(),
-                size.width,
-                size.height,
-                4,
-            ) {
-                Ok(renderer) => {
-                    *self.0.renderer.borrow_mut() = Some(renderer);
-                }
+            match self.make_renderer(context, size.width, size.height) {
+                Ok(renderer) => self.set_renderer(renderer),
                 Err(error) => log::error!("No renderer on the new GPU device yet: {error:#}"),
             }
         }
+        if self.0.compositor.is_threaded() {
+            self.0.force_next_draw.set(true);
+        }
 
         // Through the resize callback, which refreshes every view.
-        let scale_factor = self.window().scale_factor() as f32;
-        let logical = crate::Size {
-            width: crate::Pixels(size.width as f32 / scale_factor),
-            height: crate::Pixels(size.height as f32 / scale_factor),
-        };
-        self.0
-            .state
-            .callbacks
-            .invoke_mut(&self.0.state.callbacks.on_resize, |callback| {
-                callback(logical, scale_factor)
-            });
-        self.window().request_redraw();
+        self.refresh_all_views(size);
     }
 
     pub(crate) fn window(&self) -> &Arc<winit::window::Window> {
@@ -628,59 +727,65 @@ impl PlatformWindow for CrossWindow {
             .set(Some(callback));
     }
 
-    fn set_texture_exports(&self, exports: &[crate::TextureExport]) {
-        if let Some(renderer) = self.0.renderer.borrow_mut().as_mut() {
-            renderer.set_texture_exports(exports);
+    fn submit_frame(&self, packet: crate::frame_packet::FramePacket) {
+        self.0.force_next_draw.set(false);
+        let feedback_waiting = self.0.compositor.submit(self.0.compositor_key, packet);
+        // Whatever the renderer skipped this frame is only restored by a
+        // draw that answers its re-record requests. Without scheduling one,
+        // a window with nothing else going on showed a blank panel until
+        // an unrelated redraw (the viewport's periodic full render, 2.5 s).
+        // (The threaded compositor wakes the window itself.)
+        if feedback_waiting {
+            self.window().request_redraw();
         }
     }
 
-    fn draw(&self, scene: &crate::Scene, captures: Vec<crate::platform::FrameCaptureRequest>) {
-        if let Some(renderer) = self.0.renderer.borrow_mut().as_mut() {
-            let requests_pending = {
-                renderer.draw(scene, captures);
-                renderer.has_pending_requests()
-            };
-            // Whatever the renderer skipped this frame is only restored by a
-            // draw that answers its re-record requests. Without scheduling one,
-            // a window with nothing else going on showed a blank panel until
-            // an unrelated redraw (the viewport's periodic full render, 2.5 s).
-            if requests_pending {
-                self.window().request_redraw();
-            }
-        }
+    fn frame_credit(&self) -> bool {
+        CrossWindow::frame_credit(self)
+    }
+
+    fn composite_surface_frames(&self) -> bool {
+        self.0.compositor.surface_frame(self.0.compositor_key)
     }
 
     fn snapshot_frame(&self, scene: &crate::Scene) -> Option<crate::platform::FrameSnapshot> {
-        let renderer = self.0.renderer.borrow();
-        let renderer = renderer.as_ref()?;
-        let (width, height) = renderer.frame_size();
-        Some(crate::platform::FrameSnapshot {
-            width,
-            height,
-            presented: renderer.read_back_presented(),
-            fresh: renderer.render_scene_fresh(scene),
-            renderer_report: renderer.describe_scene_state(scene),
-        })
+        fn snapshot(
+            renderer: &WgpuRenderer,
+            scene: &crate::Scene,
+        ) -> crate::platform::FrameSnapshot {
+            let (width, height) = renderer.frame_size();
+            crate::platform::FrameSnapshot {
+                width,
+                height,
+                presented: renderer.read_back_presented(),
+                fresh: renderer.render_scene_fresh(scene),
+                renderer_report: renderer.describe_scene_state(scene),
+            }
+        }
+        if !self.0.compositor.is_threaded() {
+            return self.with_compositor(|target| snapshot(target.renderer(), scene));
+        }
+        // The threaded compositor answers for the scene it drew last, which
+        // is the window's rendered scene once its packet was taken.
+        self.0
+            .compositor
+            .query(
+                self.0.compositor_key,
+                super::compositor_thread::QUERY_WAIT * 8,
+                |target| {
+                    let scene = target.last()?.scene.clone();
+                    Some(snapshot(target.renderer(), &scene))
+                },
+            )
+            .flatten()
     }
 
-    fn take_dead_atlas_page_requests(&mut self) -> Vec<crate::AtlasTextureId> {
-        match self.0.renderer.borrow_mut().as_mut() {
-            Some(renderer) => renderer.take_dead_page_requests(),
-            None => Vec::new(),
-        }
-    }
-
-    fn take_slab_rerecord_requests(&mut self) -> Vec<crate::LayerKey> {
-        match self.0.renderer.borrow_mut().as_mut() {
-            Some(renderer) => renderer.take_rerecord_requests(),
-            None => Vec::new(),
-        }
+    fn take_renderer_requests(&mut self) -> crate::frame_packet::RendererRequests {
+        self.0.compositor.take_requests(self.0.compositor_key)
     }
 
     fn present_framebuffer_only(&self) {
-        if let Some(renderer) = self.0.renderer.borrow().as_ref() {
-            renderer.present_framebuffer_only();
-        }
+        self.with_compositor(|target| target.renderer().present_framebuffer_only());
     }
 
     fn completed_frame(&self) {
@@ -723,15 +828,23 @@ impl PlatformWindow for CrossWindow {
             color_conversion,
         );
 
-        // Build the present trigger: sends a CrossEvent to wake the event loop
-        // and request a redraw for this window.
-        let proxy = self.0.event_loop_proxy.clone();
-        let window_id = self.0.winit_window.get().map(|w| w.id());
-        let present_trigger: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if let Some(wid) = window_id {
-                let _ = proxy.send_event(CrossEvent::SurfacePresent(wid));
-            }
-        });
+        // Build the present trigger. Threaded compositor: wake it, and it
+        // shows the new frame under the scene it holds, without the UI.
+        // Inline: send a CrossEvent to wake the event loop and request a
+        // redraw for this window.
+        let present_trigger: Arc<dyn Fn() + Send + Sync> =
+            match self.0.compositor.surface_waker(self.0.compositor_key) {
+                Some(waker) => waker,
+                None => {
+                    let proxy = self.0.event_loop_proxy.clone();
+                    let window_id = self.0.winit_window.get().map(|w| w.id());
+                    Arc::new(move || {
+                        if let Some(wid) = window_id {
+                            let _ = proxy.send_event(CrossEvent::SurfacePresent(wid));
+                        }
+                    })
+                }
+            };
 
         Some(WgpuSurfaceHandle::new(
             ctx.device.clone(),
@@ -754,24 +867,39 @@ impl PlatformWindow for CrossWindow {
 
     #[cfg(feature = "flamegraph")]
     fn gpu_memory_snapshot(&self) -> Option<crate::GpuMemorySnapshot> {
-        self.0
-            .renderer
-            .borrow()
-            .as_ref()
-            .map(|renderer| renderer.gpu_memory_snapshot())
+        self.0.compositor.query(
+            self.0.compositor_key,
+            super::compositor_thread::QUERY_WAIT,
+            |target| target.renderer().gpu_memory_snapshot(),
+        )
     }
 
     #[cfg(feature = "flamegraph")]
     fn gpu_device_and_queue(&self) -> Option<(wgpu::Device, wgpu::Queue)> {
+        // The renderer draws on the window's context; asked of the context,
+        // so the threaded compositor need not be.
         self.0
-            .renderer
-            .borrow()
-            .as_ref()
-            .map(|renderer| renderer.gpu_device_and_queue())
+            .compositor
+            .has_target(self.0.compositor_key)
+            .then(|| {
+                let context = self.0.wgpu_context.borrow();
+                (context.device.clone(), context.queue.clone())
+            })
     }
 
     fn gpu_specs(&self) -> Option<crate::GpuSpecs> {
-        self.0.renderer.borrow().as_ref().map(|renderer| renderer.gpu_specs())
+        self.0
+            .compositor
+            .has_target(self.0.compositor_key)
+            .then(|| {
+                let info = self.0.wgpu_context.borrow().adapter.get_info();
+                crate::GpuSpecs {
+                    is_software_emulated: info.device_type == wgpu::DeviceType::Cpu,
+                    device_name: info.name,
+                    driver_name: info.driver,
+                    driver_info: info.driver_info,
+                }
+            })
     }
 
     fn update_ime_position(&self, bounds: crate::Bounds<crate::Pixels>) {

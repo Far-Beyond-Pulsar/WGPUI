@@ -320,6 +320,10 @@ impl PixelHarness {
     /// Upload a scene's flat arrays into the shared fixed buffers, mirroring
     /// draw()'s legacy uploads.
     fn upload_legacy_arrays(&self, scene: &Scene) {
+        // Written behind the renderer's back: forget what it believes is there.
+        self.context
+            .uploaded_scene
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         let uploads: [(&parking_lot::Mutex<wgpu::Buffer>, &[u8]); 5] = [
             (&self.context.quads_buffer, bytemuck::cast_slice(&scene.quads)),
             (&self.context.shadows_buffer, bytemuck::cast_slice(&scene.shadows)),

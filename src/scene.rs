@@ -144,6 +144,11 @@ pub(crate) struct Scene {
     /// resolves each against its own registry at draw time — the scene never
     /// holds GPU state, only the marker plus the packed bytes that back it.
     pub(crate) layer_slab_spans: Vec<LayerSlabSpan>,
+    /// Identifies the finished contents of the flat primitive arrays: a new
+    /// value from every [`Scene::finish`], zero while the scene is being
+    /// built. The renderer keeps the GPU copy of a scene it has already
+    /// uploaded, so presenting it again uploads nothing.
+    pub(crate) generation: u64,
 }
 
 impl Default for Scene {
@@ -170,6 +175,7 @@ impl Default for Scene {
             polychrome_sprites: Vec::new(),
             surfaces: Vec::new(),
             layer_slab_spans: Vec::new(),
+            generation: 0,
         }
     }
 }
@@ -200,6 +206,7 @@ impl Scene {
         self.polychrome_sprites.clear();
         self.surfaces.clear();
         self.layer_slab_spans.clear();
+        self.generation = 0;
     }
 
     pub fn len(&self) -> usize {
@@ -543,6 +550,7 @@ impl Scene {
     }
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
+        self.generation = 0;
         let mut primitive = primitive.into();
         let clipped_bounds = primitive
             .bounds()
@@ -809,6 +817,9 @@ impl Scene {
             .sort_by_key(|boundary| (boundary.order, !boundary.is_start));
         self.layer_slab_spans
             .sort_by_key(|span| span.order);
+        // One sequence shared by every copy of this crate, so two scenes never
+        // carry the same value into a shared GPU context.
+        self.generation = crate::shared_runtime::next_surface_id();
     }
 
     // Production draws through `frame_batches`; this remains the legacy
@@ -1877,8 +1888,10 @@ pub(crate) enum SurfaceContent {
     /// samples it from its layer-texture cache; the surface's bounds select
     /// the sub-rect (the texture covers the layer's buffer extent) and the
     /// content mask clips to the layer's visible rect.
-    /// The key names the layer to re-record if its texture is missing.
-    Layer(LayerId, LayerKey),
+    /// The key names the layer to re-record if its texture is missing, and
+    /// the token is the content generation the texture must hold: a bake that
+    /// never reached the renderer leaves an older one there.
+    Layer(LayerId, LayerKey, u64),
 }
 
 /// Renderer-side target carried by a texture-retained layer's slab spans

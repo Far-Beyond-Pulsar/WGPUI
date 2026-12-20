@@ -5,6 +5,7 @@ use crate::{
     PlatformInput, PlatformWindow as _, PriorityQueueReceiver, RunnableVariant, ScrollWheelEvent,
     Size, WgpuOptions,
     platform::cross::{
+        compositor::Compositor,
         dispatcher::{CrossEvent, Dispatcher},
         keyboard::CrossKeyboardLayout,
         render_context::{ContextSlot, WgpuContext},
@@ -93,6 +94,8 @@ pub(crate) struct CrossPlatform {
     #[cfg(not(target_family = "wasm"))]
     single_instance: RefCell<Option<SingleInstanceRuntime>>,
     active_context: ActiveContext,
+    /// Every window's renderer and swapchain (inline driver).
+    compositor: Compositor,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -208,6 +211,7 @@ struct AppState {
     last_device_attempt: Option<Instant>,
     #[cfg(target_family = "wasm")]
     proxy: winit::event_loop::EventLoopProxy<CrossEvent>,
+    compositor: Compositor,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -264,6 +268,11 @@ impl CrossPlatform {
         let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
 
         let text_system = Arc::new(CosmicTextSystem::with_locale(locale));
+        let compositor = if headless {
+            Compositor::default()
+        } else {
+            Compositor::new(&event_loop_proxy)
+        };
 
         Ok(Self {
             background_executor,
@@ -284,6 +293,7 @@ impl CrossPlatform {
             #[cfg(not(target_family = "wasm"))]
             single_instance: RefCell::new(None),
             active_context: Rc::new(Cell::new(None)),
+            compositor,
         })
     }
 
@@ -464,6 +474,7 @@ impl Platform for CrossPlatform {
             wgpu_context: self.wgpu_context.clone(),
             wgpu_options: self.wgpu_options.clone(),
             proxy: self.event_loop_proxy.clone(),
+            compositor: self.compositor.clone(),
         };
 
         #[cfg(not(target_family = "wasm"))]
@@ -492,6 +503,7 @@ impl Platform for CrossPlatform {
             wgpu_context: self.wgpu_context.clone(),
             wgpu_options: self.wgpu_options.clone(),
             last_device_attempt: None,
+            compositor: self.compositor.clone(),
         };
 
         #[cfg(target_family = "wasm")]
@@ -619,6 +631,7 @@ impl Platform for CrossPlatform {
                 .get()
                 .expect("WgpuContext not initialized"),
             self.event_loop_proxy.clone(),
+            self.compositor.clone(),
         );
 
         let success = with_active_context(&self.active_context, |event_loop, app_state| {
@@ -1250,6 +1263,25 @@ impl AppState {
         self.clear_active_context();
     }
 
+    /// What the threaded compositor asked of the UI thread: redraw a window
+    /// (its frame was taken while it waited, or feedback arrived), give one a
+    /// new renderer, drop released windows. Re-raises a compositor panic.
+    fn service_compositor(&mut self) {
+        let service = self.compositor.service();
+        if service.redraw.is_empty() && service.need_renderer.is_empty() {
+            return;
+        }
+        for window in self.windows.values() {
+            let key = window.0.compositor_key;
+            if service.need_renderer.contains(&key) {
+                window.rebuild_renderer();
+            }
+            if service.redraw.contains(&key) {
+                window.window().request_redraw();
+            }
+        }
+    }
+
     fn drain_main_queue(&mut self) {
         wgpui_scope!("Main: drain foreground task queue");
         while let Ok(Some(runnable)) = self.main_rx.try_pop() {
@@ -1334,6 +1366,7 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                     self.active_window_id.set(None);
                 }
             }
+            CrossEvent::Compositor => self.service_compositor(),
         }
 
         self.clear_active_context();
@@ -1456,6 +1489,7 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
         self.set_active_context(event_loop);
 
         self.drain_main_queue();
+        self.service_compositor();
         #[cfg(not(target_family = "wasm"))]
         self.recover_lost_device();
 
@@ -1547,7 +1581,12 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {}
 
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {}
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Stop the compositor thread (a bounded wait). It drops every
+        // renderer and swapchain first and hands the windows back to be
+        // dropped here, on their own thread.
+        self.compositor.shutdown();
+    }
 
     fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {}
 
@@ -1721,27 +1760,11 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                 window.window().request_redraw();
                 let scale_factor = window.scale_factor();
 
-                let mut renderer_slot = window.0.renderer.borrow_mut();
-                if let Some(renderer) = renderer_slot.as_mut() {
-                    renderer.update_drawable_size(Size {
-                        width: DevicePixels(physical_size.width as i32),
-                        height: DevicePixels(physical_size.height as i32),
-                    });
-                } else {
-                    // Renderer may not exist yet if initialization was skipped
-                    // (e.g. canvas reported 0x0 on WASM). Create it now.
-                    let renderer = WgpuRenderer::new(
-                        window.0.wgpu_context.borrow().clone(),
-                        window.window().clone(),
-                        window.0.sprite_atlas.clone(),
-                        physical_size.width,
-                        physical_size.height,
-                        4,
-                    )
-                    .expect("Failed to create renderer from resize");
-                    *renderer_slot = Some(renderer);
-                }
-                drop(renderer_slot);
+                // Inline: the swapchain is reconfigured now. Threaded: the
+                // compositor reconfigures to the newest size before its next
+                // image, and shows the scene it holds at that size until the
+                // UI's new layout arrives (never waits for it, T4).
+                window.resized(physical_size);
                 let size = crate::Size {
                     width: crate::Pixels(physical_size.width as f32 / scale_factor),
                     height: crate::Pixels(physical_size.height as f32 / scale_factor),
@@ -1827,46 +1850,16 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                     return;
                 }
 
-                // Try fast blit path for pending surfaces.
-                //
+                // `WGPUI_DEBUG_UI_STALL_MS`: a slow UI frame on purpose.
+                crate::debug_ui_stall::maybe_stall();
+
                 // `force_render` means "the cached-view fast paths cannot be
-                // trusted this frame, run a full compositor pass". That is only
-                // true when a blit was *attempted and failed* — a failed blit
-                // has already flipped ready->display for the pending surfaces
-                // (see `blit_surfaces_direct`) without getting their pixels onto
-                // the swapchain, so the compositor has to redraw.
-                //
-                // Having no pending surfaces at all is the ordinary case (no
-                // wgpu surfaces in the tree, or a render thread using
-                // `present_synced_silent`) and must NOT force a render:
-                // `about_to_wait` requests a redraw on every event-loop
-                // iteration, so forcing here would run `window.refresh()` — and
-                // thereby discard every cached view — at event-loop rate.
-                //
-                // Off unless `WGPUI_FAST_SURFACE_BLIT=1`. The blit draws only
-                // the surfaces, so it presents over whatever the acquired
-                // swapchain image last held and paints over any UI composited
-                // on top of a surface. After a single UI update the other
-                // swapchain images still hold the old UI (or undefined content
-                // on flip-discard swapchains), and every viewport frame showed
-                // one of them: panels flashed stale or black until enough full
-                // composites cycled through. `refresh_buffers` already turns a
-                // new surface frame into a display-only re-present of the last
-                // scene, which is correct and skips the tree walk anyway.
-                let mut force_render = false;
-                static FAST_SURFACE_BLIT: std::sync::LazyLock<bool> =
-                    std::sync::LazyLock::new(|| {
-                        std::env::var("WGPUI_FAST_SURFACE_BLIT").is_ok_and(|value| value == "1")
-                    });
-                if let Some(renderer) = window.0.renderer.borrow_mut().as_mut() {
-                    force_render = renderer.needs_full_redraw();
-                    if *FAST_SURFACE_BLIT {
-                        wgpui_scope!("Main: fast-blit pending surfaces");
-                        if let Some(pending_surfaces) = renderer.get_pending_surfaces() {
-                            force_render |= !renderer.blit_surfaces_direct(&pending_surfaces);
-                        }
-                    }
-                }
+                // trusted this frame": the renderer's last frame did not
+                // complete (no swapchain image) or the swapchain was resized.
+                // A new surface frame alone never forces a render:
+                // `refresh_buffers` turns it into a display-only re-present.
+                let force_render = window.force_render();
+                let frame_credit = window.frame_credit();
 
                 wgpui_scope!("Main: on_request_frame callback");
                 window.0.state.callbacks.invoke_mut(
@@ -1875,6 +1868,7 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                         cb(crate::RequestFrameOptions {
                             force_render,
                             require_presentation: true,
+                            frame_credit,
                         });
                     },
                 );

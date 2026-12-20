@@ -1,6 +1,6 @@
 use parking_lot::Mutex;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::surface_registry::SurfaceRegistry;
 
@@ -116,6 +116,10 @@ pub struct WgpuContext {
     pub(super) mono_sprites_buffer: Mutex<wgpu::Buffer>,
     pub(super) poly_sprites_buffer: Mutex<wgpu::Buffer>,
     pub(super) paths_vertices_buffer: Mutex<wgpu::Buffer>,
+    /// The `Scene::generation` whose flat arrays the seven buffers above hold,
+    /// zero for none. Kept here, beside the buffers, because every window's
+    /// renderer writes into the same ones.
+    pub(super) uploaded_scene: AtomicU64,
 
     pub(crate) surface_registry: Arc<SurfaceRegistry>,
 
@@ -520,6 +524,7 @@ impl WgpuContext {
             mono_sprites_buffer: Mutex::new(mono_sprites_buffer),
             poly_sprites_buffer: Mutex::new(poly_sprites_buffer),
             paths_vertices_buffer: Mutex::new(paths_vertices_buffer),
+            uploaded_scene: AtomicU64::new(0),
             surface_registry: Arc::new(SurfaceRegistry::new()),
             desired_maximum_frame_latency,
             gpu_submit_lock: Arc::new(parking_lot::RwLock::new(())),

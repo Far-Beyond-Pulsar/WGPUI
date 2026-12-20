@@ -11,6 +11,15 @@
 //! This binary and the fixture each install a `TaggedAllocator` with a
 //! different tag, so any cross-binary free aborts the process, and both
 //! heaps are compared byte-for-byte against their baselines.
+//!
+//! Compiled out when `std` is linked dynamically (`-C prefer-dynamic`, the
+//! repository default; `gpui_dynamic_std` from `build.rs`): `std` then
+//! allocates from its own heap, not through this binary's tagged allocator,
+//! and the first such block it frees aborts the process. Run with static
+//! `std`, for example `RUSTFLAGS="-C target-feature=+crt-static"` and a
+//! scratch `CARGO_TARGET_DIR`.
+
+#![cfg(not(gpui_dynamic_std))]
 
 #[path = "support/fixture_build.rs"]
 mod fixture_build;

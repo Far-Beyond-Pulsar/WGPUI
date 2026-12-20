@@ -344,11 +344,14 @@ impl Tiling {
     }
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(crate) struct RequestFrameOptions {
     pub(crate) require_presentation: bool,
     /// Force refresh of all rendering states when true
     pub(crate) force_render: bool,
+    /// The compositor took the last frame: a new one may be built. `false`
+    /// leaves a dirty window dirty until the compositor wakes it.
+    pub(crate) frame_credit: bool,
 }
 
 /// See [`PlatformWindow::snapshot_frame`]. Pixels are tightly packed RGBA8 rows.
@@ -424,22 +427,25 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>);
     fn on_close(&self, callback: Box<dyn FnOnce()>);
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
-    fn draw(&self, scene: &Scene, captures: Vec<FrameCaptureRequest>);
-    /// The regions the next [`draw`](Self::draw) copies out as textures
-    /// ([`crate::TextureExport`]); a platform with no GPU frame ignores them.
-    fn set_texture_exports(&self, _exports: &[crate::TextureExport]) {}
+    /// Hand a finished frame to the window's compositor, which draws and
+    /// presents it (`.agents/UI_COMPOSITOR_DESIGN.md`). A platform with no GPU
+    /// frame drops it.
+    fn submit_frame(&self, packet: crate::frame_packet::FramePacket);
+    /// Whether the window may build a frame now. With the threaded
+    /// compositor, `false` while the last submitted frame is not taken yet;
+    /// the window is woken when it is (credit pacing).
+    fn frame_credit(&self) -> bool {
+        true
+    }
+    /// A new frame of an external surface: `true` when the platform's
+    /// compositor shows it without a UI draw (the threaded compositor), so
+    /// the window need not be marked dirty.
+    fn composite_surface_frames(&self) -> bool {
+        false
+    }
     fn present_framebuffer_only(&self);
     fn completed_frame(&self) {}
 
-    /// Drain this window's own pending slab re-record requests (retained
-    /// rendering, spec #94): keys whose GPU residency was poisoned or evicted
-    /// renderer-side, so the layer rebuilds before its slab is drawn again.
-    ///
-    /// Must return only this window's requests. A shared queue would let one
-    /// window's draw consume another window's keys — `LayerKey` is unique per
-    /// window, not per process — and the stolen request would never be
-    /// honored, leaving the owner's layers skipping draws indefinitely.
-    /// Default empty for platforms without a slab-backed renderer.
     /// Frame snapshot (`WGPUI_FRAME_SNAPSHOT`): what the renderer last put on
     /// screen, `scene` drawn by a renderer with no cross-frame state, and the
     /// renderer's view of `scene`. `None` without a GPU renderer.
@@ -447,15 +453,19 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         None
     }
 
-    /// Atlas pages the renderer found destroyed under content drawn without
-    /// a layer key. The window re-records the layers whose retained sprites
-    /// sit on them.
-    fn take_dead_atlas_page_requests(&mut self) -> Vec<crate::AtlasTextureId> {
-        Vec::new()
-    }
-
-    fn take_slab_rerecord_requests(&mut self) -> Vec<crate::LayerKey> {
-        Vec::new()
+    /// Drain this window's compositor feedback (retained rendering, spec
+    /// #94): layers whose GPU residency was poisoned or evicted, so they
+    /// rebuild before their slab is drawn again, and atlas pages found
+    /// destroyed under content drawn without a layer key, so the layers whose
+    /// retained sprites sit on them are recorded again.
+    ///
+    /// Must return only this window's requests. A shared queue would let one
+    /// window's draw consume another window's keys — `LayerKey` is unique per
+    /// window, not per process — and the stolen request would never be
+    /// honored, leaving the owner's layers skipping draws indefinitely.
+    /// Default empty for platforms without a slab-backed renderer.
+    fn take_renderer_requests(&mut self) -> crate::frame_packet::RendererRequests {
+        Default::default()
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;

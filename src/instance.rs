@@ -46,15 +46,11 @@
 //! ancestor gets no benefit from this phase; it rebuilds every frame exactly
 //! as it does today.
 
-use crate::{
-    Bounds, ContentMask, ElementId, EntityId, Invalidation, LayoutId, PaintIndex, Pixels,
-    PrepaintStateIndex,
-};
+use crate::{Bounds, ContentMask, ElementId, EntityId, Invalidation, LayoutId, Pixels};
 use crate::layer::LayerItem;
 use collections::FxHashSet;
 use std::any::Any;
 use std::hash::{Hash, Hasher};
-use std::ops::Range;
 
 /// The stable address of one retained element within its owning layer.
 ///
@@ -156,17 +152,6 @@ pub(crate) struct ElementInstance {
     /// territory a future phase can add without changing this shape.
     pub bounds: Bounds<Pixels>,
     pub content_mask: ContentMask<Pixels>,
-    /// Bracket into `rendered_frame`'s arrays for everything `prepaint`
-    /// registered: hitboxes, tooltip requests, accessed element states, the
-    /// dispatch subtree, deferred draws, shaped text. Replayed via
-    /// `Window::reuse_prepaint`, bounds-checked via `Window::invalid_reuse_range`
-    /// — the exact mechanism `AnyViewState` already uses for whole views.
-    pub prepaint_range: Range<PrepaintStateIndex>,
-    /// Bracket into `rendered_frame`'s arrays for everything `paint`
-    /// registered *except* primitives: cursor styles, input handlers, mouse
-    /// listeners, accessed element states, tab stops, shaped text. Replayed
-    /// via `Window::reuse_paint_except_scene`.
-    pub paint_range: Range<PaintIndex>,
     /// This instance's own retained primitives (and any nested `.layer()`
     /// references within its subtree), in paint order, carrying the
     /// layer-local draw orders they were recorded with. Replayed via

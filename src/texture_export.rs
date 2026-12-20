@@ -44,8 +44,9 @@ pub struct ExportedTexture {
     pub version: u64,
 }
 
-#[derive(Clone, Copy)]
-struct Region {
+/// Where an export's element was, as of one frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Region {
     /// The visible part of the element, in the window's logical pixels.
     bounds: Bounds<Pixels>,
     scale_factor: f32,
@@ -114,12 +115,22 @@ impl TextureExport {
     pub fn same_as(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
+
+    /// The region as the last paint left it. A frame packet keeps this, so
+    /// the copy is taken from the place the export was in *that* frame even
+    /// when a newer paint has moved it since.
+    pub(crate) fn region_snapshot(&self) -> Option<ExportRegion> {
+        self.0.state.lock().region
+    }
 }
 
-/// The renderer's side: which exports the last frame held.
+/// [`Region`] as a frame packet carries it.
+pub(crate) type ExportRegion = Region;
+
+/// The renderer's side: which exports the last frame held, and where.
 #[derive(Default)]
 pub(crate) struct ExportCopies {
-    wanted: Vec<TextureExport>,
+    wanted: Vec<(TextureExport, Option<Region>)>,
 }
 
 /// A copy recorded but not yet submitted.
@@ -131,14 +142,13 @@ pub(crate) struct PendingExport {
 
 impl ExportCopies {
     /// The exports of the frame about to be drawn.
-    pub(crate) fn set_wanted(&mut self, exports: &[TextureExport]) {
-        for old in &self.wanted {
-            if !exports.iter().any(|export| export.same_as(old)) {
+    pub(crate) fn set_wanted(&mut self, exports: Vec<(TextureExport, Option<Region>)>) {
+        for (old, _) in &self.wanted {
+            if !exports.iter().any(|(export, _)| export.same_as(old)) {
                 old.0.on_screen.store(false, Ordering::Release);
             }
         }
-        self.wanted.clear();
-        self.wanted.extend_from_slice(exports);
+        self.wanted = exports;
     }
 
     /// Record the copy of each wanted region out of `frame`, the composed
@@ -152,7 +162,7 @@ impl ExportCopies {
     ) -> Vec<PendingExport> {
         self.wanted
             .iter()
-            .filter_map(|export| record_one(export, device, encoder, frame))
+            .filter_map(|(export, region)| record_one(export, *region, device, encoder, frame))
             .collect()
     }
 
@@ -189,11 +199,13 @@ fn device_rect(region: Region, width: u32, height: u32) -> Option<(u32, u32, u32
 
 fn record_one(
     export: &TextureExport,
+    region: Option<Region>,
     device: &wgpu::Device,
     encoder: &mut wgpu::CommandEncoder,
     frame: &wgpu::Texture,
 ) -> Option<PendingExport> {
-    let (region, latest) = {
+    let region = region?;
+    let latest = {
         let mut state = export.0.state.lock();
         // A window that moved to another device (its own was lost) cannot use
         // the old copy, and neither can who samples it.
@@ -201,7 +213,7 @@ fn record_one(
             state.device = None;
             state.latest = None;
         }
-        (state.region?, state.latest.clone())
+        state.latest.clone()
     };
     let Some((x, y, width, height)) = device_rect(region, frame.width(), frame.height()) else {
         export.0.on_screen.store(false, Ordering::Release);

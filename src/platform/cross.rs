@@ -1,4 +1,6 @@
 pub mod atlas;
+pub(crate) mod compositor;
+pub(crate) mod compositor_thread;
 pub mod dispatcher;
 pub mod keyboard;
 #[cfg(target_os = "macos")]

@@ -1,7 +1,7 @@
 use crate::{
     AnyElement, AnyEntity, AnyWeakEntity, App, Bounds, ContentMask, Context, Element,
     ElementGeometry, ElementId, Entity, EntityId, GlobalElementId, InspectorElementId, IntoElement,
-    LayerPolicy, LayoutId, PaintIndex, Pixels, PrepaintStateIndex, Render, Style, StyleRefinement,
+    LayerPolicy, LayoutId, Pixels, Render, Style, StyleRefinement,
     TextStyle, WeakEntity,
 };
 use crate::{Empty, Window, ElementArenaScope};
@@ -9,16 +9,13 @@ use anyhow::Result;
 use collections::FxHashSet;
 use refineable::Refineable;
 use std::rc::Rc;
-use std::{any::TypeId, fmt, ops::Range};
+use std::{any::TypeId, fmt};
 
 struct AnyViewState {
-    prepaint_range: Range<PrepaintStateIndex>,
-    paint_range: Range<PaintIndex>,
     cache_key: ViewCacheKey,
     accessed_entities: FxHashSet<EntityId>,
-    /// Set while an off-screen auto-height view skipped its prepaint. Its
-    /// recorded ranges then describe an older frame, so it must rebuild before
-    /// it can ever be reused or replayed again.
+    /// Set while an off-screen auto-height view skipped its prepaint. It has no
+    /// record in this frame, so it rebuilds when it comes back into view.
     culled: bool,
 }
 
@@ -39,7 +36,7 @@ fn remembered_view_height(id: &GlobalElementId, window: &mut Window) -> Option<P
     height
 }
 
-fn remember_view_height(id: &GlobalElementId, height: Pixels, window: &mut Window) {
+pub(crate) fn remember_view_height(id: &GlobalElementId, height: Pixels, window: &mut Window) {
     window.with_element_state::<Option<RememberedViewHeight>, _>(id, |_, _| {
         ((), Some(RememberedViewHeight(height)))
     });
@@ -63,8 +60,6 @@ pub(crate) fn refresh_view_dependencies(
         match state {
             Some(state) => ((), state),
             None => ((), AnyViewState {
-                prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
-                paint_range: PaintIndex::default()..PaintIndex::default(),
                 cache_key: ViewCacheKey::default(),
                 accessed_entities: FxHashSet::default(),
                 culled: true,
@@ -318,6 +313,7 @@ impl AnyView {
 
     /// Run this view's `render` and box the result.
     pub(crate) fn render_element(&self, window: &mut Window, cx: &mut App) -> AnyElement {
+        crate::render_stats::count("view: rendered");
         (self.render)(self, window, cx)
     }
 
@@ -425,6 +421,7 @@ impl Element for AnyView {
                         wgpui_scope_dyn!(format!("render {}", self.type_name));
                         let _ui_work =
                             crate::ui_work::enter(crate::ui_work::UiWork::Render(self.type_name));
+                        crate::render_stats::count("view: rendered");
                         (self.render)(self, window, cx)
                     };
                     let layout_id = element.request_layout(window, cx);
@@ -464,15 +461,20 @@ impl Element for AnyView {
                     let content_mask = window.content_mask();
                     let text_style = window.text_style();
 
-                    // Stored ranges are absolute offsets into per-frame arrays.
-                    // Verify they still fit before anything is copied — a stale
+                    // Where last frame put this view's output. The frame keeps
+                    // that, so it stays right when an ancestor replayed this view
+                    // without visiting it. See `window/replay_records.rs`.
+                    let record = global_id.and_then(|id| window.view_record(id));
+
+                    // Verify the ranges still fit before anything is copied — a stale
                     // range would otherwise slice out of bounds and abort the
                     // process. Both ranges are checked here, at prepaint, because
                     // once prepaint commits to reusing, paint has no rebuild path
                     // left. A failure is just a cache miss: we fall through and
                     // rebuild, costing a frame's work rather than the process.
-                    let stale_range = element_state.as_ref().and_then(|state| {
-                        window.invalid_reuse_range(&state.prepaint_range, &state.paint_range)
+                    let stale_range = record.as_ref().and_then(|record| {
+                        let paint = record.paint.as_ref()?;
+                        window.invalid_reuse_range(&record.prepaint_range, &paint.range)
                     });
                     if let Some((array, end, len)) = stale_range {
                         log_stale_reuse_range(self.entity_id(), array, end, len);
@@ -508,23 +510,17 @@ impl Element for AnyView {
                         && !content_mask.bounds.intersects(&bounds)
                     {
                         crate::render_stats::count("view cache: culled (off-screen)");
-                        let empty_range = {
-                            let index = window.prepaint_index();
-                            index.clone()..index
-                        };
                         let mut state = element_state.unwrap_or_else(|| AnyViewState {
-                            prepaint_range: empty_range.clone(),
-                            paint_range: PaintIndex::default()..PaintIndex::default(),
                             cache_key: ViewCacheKey::default(),
                             accessed_entities: FxHashSet::default(),
                             culled: true,
                         });
                         state.culled = true;
-                        state.prepaint_range = empty_range;
                         return (None, state);
                     }
 
-                    if let Some(mut element_state) = element_state
+                    if let Some(element_state) = element_state
+                        && let Some(record) = record
                         && stale_range.is_none()
                         && !element_state.culled
                         && element_state.cache_key.bounds == bounds
@@ -546,7 +542,7 @@ impl Element for AnyView {
                         crate::render_stats::count("view cache: reused");
                         let _t = crate::render_stats::scope("view cache: reuse_prepaint");
                         let prepaint_start = window.prepaint_index();
-                        window.reuse_prepaint(element_state.prepaint_range.clone());
+                        window.reuse_prepaint(record.prepaint_range.clone());
                         if self.is_isolation_boundary() {
                             // Its dependencies stay its own; see `AnyView::isolated`.
                             if let Some(id) = global_id {
@@ -573,10 +569,16 @@ impl Element for AnyView {
                         // them again. Rebuilding would run `render` and a full
                         // `layout_as_root` on every reuse, which is most of
                         // what the cache is here to skip.
-                        window.replay_frame_effects(&element_state.prepaint_range, cx);
+                        // Not inside an isolated view re-rendered in place: the
+                        // walk that follows replays them (`window/isolated.rs`).
+                        if !window.isolated_rerendering {
+                            window.replay_frame_effects(&record.prepaint_range, cx);
+                        }
 
                         let prepaint_end = window.prepaint_index();
-                        element_state.prepaint_range = prepaint_start..prepaint_end;
+                        if let Some(id) = global_id {
+                            window.record_view_prepaint(id, prepaint_start..prepaint_end);
+                        }
 
                         return (None, element_state);
                     }
@@ -637,6 +639,7 @@ impl Element for AnyView {
                             // `frame: render` nests under `frame: prepaint`.
                             let _frame_render = crate::render_stats::scope("frame: render");
                             wgpui_scope_dyn!(format!("render {}", self.type_name));
+                            crate::render_stats::count("view: rendered");
                             (self.render)(self, window, cx)
                         };
                         let mut measured_height = None;
@@ -667,8 +670,12 @@ impl Element for AnyView {
                     // A rebuild that measured a different height than the cached
                     // node was given: remember the new one and invalidate, so the
                     // ancestors lay out with it on the next frame.
+                    // Compared with the height the node asked for, not the one
+                    // it got: a parent may shrink or stretch it, and asking for
+                    // a frame over that would never settle.
                     if let (Some(height), Some(id)) = (measured_height, global_id)
-                        && (height - bounds.size.height).abs() > crate::px(0.5)
+                        && remembered_view_height(id, window)
+                            .is_none_or(|asked| (height - asked).abs() > crate::px(0.5))
                     {
                         remember_view_height(id, height, window);
                         if self.is_isolation_boundary() {
@@ -681,6 +688,9 @@ impl Element for AnyView {
 
                     let prepaint_end = window.prepaint_index();
                     window.nested_view_cache_suppressed = nested_cache_suppressed;
+                    if let Some(id) = global_id {
+                        window.record_view_prepaint(id, prepaint_start..prepaint_end);
+                    }
 
                     if self.is_isolation_boundary()
                         && let Some(id) = global_id
@@ -700,8 +710,6 @@ impl Element for AnyView {
                         Some(element),
                         AnyViewState {
                             accessed_entities,
-                            prepaint_range: prepaint_start..prepaint_end,
-                            paint_range: PaintIndex::default()..PaintIndex::default(),
                             cache_key: ViewCacheKey {
                                 bounds,
                                 content_mask,
@@ -741,7 +749,7 @@ impl Element for AnyView {
                 let layers_enabled = crate::layer::layers_enabled();
 
                 window.with_element_state::<AnyViewState, _>(global_id, |element_state, window| {
-                    let mut element_state = element_state.unwrap();
+                    let element_state = element_state.unwrap();
 
                     let paint_start = window.paint_index();
 
@@ -765,24 +773,28 @@ impl Element for AnyView {
                     } else {
                         if element_state.culled {
                             // Off-screen and skipped in prepaint: nothing to replay.
-                            let paint_end = window.paint_index();
-                            element_state.paint_range = paint_start..paint_end;
                             return ((), element_state);
                         }
-                        window.reuse_paint_except_scene(&element_state.paint_range);
+                        // Prepaint committed to reusing, so the record is there.
+                        let previous = window.view_record(global_id).and_then(|record| record.paint);
+                        if let Some(previous) = &previous {
+                            window.reuse_paint_except_scene(&previous.range);
+                        }
                         // The layer can be gone even though prepaint committed
                         // to reusing — eviction is driven by draw age, and this
                         // view's element state outlives it. Falling back to the
                         // recorded scene range keeps that a slower frame rather
                         // than a missing panel.
-                        if !window.try_composite_layer(layer_key) {
-                            window.replay_scene_range(&element_state.paint_range);
+                        if !window.try_composite_layer(layer_key)
+                            && let Some(previous) = previous.filter(|previous| previous.has_scene)
+                        {
+                            window.replay_scene_range(&previous.range);
                         }
                     }
 
 
                     let paint_end = window.paint_index();
-                    element_state.paint_range = paint_start..paint_end;
+                    window.record_view_paint(global_id, paint_start..paint_end);
 
                     ((), element_state)
                 })

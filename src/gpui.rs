@@ -6,6 +6,7 @@
 #![allow(clippy::type_complexity)] // Not useful, GPUI makes heavy use of callbacks
 #![allow(clippy::collapsible_else_if)] // False positives in platform specific code
 #![allow(unused_mut)] // False positives in platform specific code
+#![recursion_limit = "256"] // Send/Sync of the compositor thread's inbox (it carries renderers) goes deep into wgpu
 
 extern crate self as gpui;
 
@@ -67,6 +68,10 @@ mod path_builder;
 mod perf_ab_tests;
 mod platform;
 pub mod prelude;
+pub mod present_timing;
+pub mod debug_ui_stall;
+pub mod compositor_thread;
+mod frame_packet;
 mod queue;
 pub mod render_stats;
 pub mod ui_frame_signal;

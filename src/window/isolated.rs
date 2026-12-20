@@ -26,13 +26,18 @@
 //! 3. The walk then replays the ancestors as usual, and their composite picks
 //!    the new items up.
 //!
-//! # What is deliberately not refreshed
+//! # Its interactive surface
 //!
-//! Hitboxes, listeners, tooltips, focus and dispatch nodes: the scratch frame is
-//! thrown away, so the boundary's interactive surface stays as the last walk
-//! recorded it. That is why a boundary has to be display-only, and why a height
-//! change (which the ancestors must lay out for) falls back to the ordinary
-//! path instead of being absorbed here.
+//! The walk replays the boundary's hitboxes and listeners from last frame. The
+//! re-render therefore hands out the hitbox ids the walk recorded for it, in
+//! order, and puts its own mouse listeners, cursor styles, input handlers,
+//! tooltips and key listeners in place of the recorded ones, so what it paints
+//! (a hover style) and what the walk replays (a hover listener remembering
+//! whether it was hovered) describe the same moment. What is cached inside it is
+//! replayed into the scratch frame and comes back the same way. A re-render
+//! whose hitboxes or listeners do not pair one for one with the record changed
+//! structure, and falls back to its ancestors, as a height change (which they
+//! must lay out for) does. Focus order and deferred draws are still the walk's.
 
 use super::*;
 use crate::AnyWeakView;
@@ -187,6 +192,7 @@ impl Window {
             || layer.texture_retained
             || layer.cache_key.bounds != record.bounds
         {
+            crate::render_stats::count("isolated view: fell back (layer unusable)");
             return false;
         }
 
@@ -197,6 +203,24 @@ impl Window {
         let global_id = record.global_id.clone();
         let mask = record.content_mask.clone();
         let text_style_stack = record.text_style_stack.clone();
+
+        // Where the walk put this view's hitboxes and listeners, which it will
+        // replay this frame. The re-render reuses those hitbox ids and puts its
+        // own listeners in their place, so hover styles, the hit test and the
+        // listeners (a hover listener remembers whether it was hovered) all
+        // describe the same moment. Without a record there is nothing to
+        // patch.
+        let Some((recorded_prepaint, recorded_paint)) = self.rendered_view_ranges(layer_key) else {
+            crate::render_stats::count("isolated view: fell back (no record)");
+            return false;
+        };
+        let recorded_hitboxes =
+            recorded_prepaint.start.hitboxes_index..recorded_prepaint.end.hitboxes_index;
+        let Some(recorded_ids) = self.rendered_frame.hitboxes.get(recorded_hitboxes) else {
+            return false;
+        };
+        self.isolated_hitbox_ids = recorded_ids.iter().map(|hitbox| hitbox.id).collect();
+        let expected_hitboxes = self.isolated_hitbox_ids.len();
 
         // Everything this does to the frame lands in a scratch frame.
         let mut scratch = self.isolated_scratch.take().unwrap_or_else(|| {
@@ -219,6 +243,7 @@ impl Window {
 
         let _arena_scope = ElementArenaScope::enter(cx.element_arena());
         self.invalidator.set_phase(DrawPhase::Prepaint);
+        self.isolated_rerendering = true;
         let ((element, measured), accessed) = cx.detect_accessed_entities_with(false, |cx| {
             self.with_rendered_view(id, |window| {
                 let mut element = view.render_element(window, cx);
@@ -240,8 +265,13 @@ impl Window {
 
         // A different height is for the ancestors to lay out around.
         let resized = measured.is_some_and(|height| (height - bounds.size.height).abs() > px(0.5));
+        // A different set of hitboxes is a different structure: the walk's
+        // listeners could not be patched one for one.
+        let same_hitboxes = self.isolated_hitbox_ids.is_empty()
+            && self.next_frame.hitboxes.len() == expected_hitboxes;
+        self.isolated_hitbox_ids.clear();
         let mut element = element;
-        if !resized {
+        if !resized && same_hitboxes {
             self.invalidator.set_phase(DrawPhase::Paint);
             self.with_rendered_view(id, |window| {
                 window.record_layer(layer_key, cache_key, LayerPolicy::compat(), |window| {
@@ -255,6 +285,7 @@ impl Window {
         self.content_mask_stack = saved_mask;
         self.element_opacity = saved_opacity;
         mem::swap(&mut self.next_frame, &mut *scratch);
+        self.isolated_rerendering = false;
 
         // Element state the subtree used moved from the previous frame into the
         // scratch one; hand it to the real frame, or it would be swept.
@@ -264,10 +295,81 @@ impl Window {
         self.next_frame
             .accessed_element_states
             .extend(scratch.accessed_element_states.drain(..));
+
+        // Put the re-render's listeners where the walk will replay them from.
+        let mut patched = false;
+        if !resized && same_hitboxes {
+            let listeners = recorded_paint.start.mouse_listeners_index
+                ..recorded_paint.end.mouse_listeners_index;
+            let cursors =
+                recorded_paint.start.cursor_styles_index..recorded_paint.end.cursor_styles_index;
+            let inputs =
+                recorded_paint.start.input_handlers_index..recorded_paint.end.input_handlers_index;
+            let tooltips =
+                recorded_prepaint.start.tooltips_index..recorded_prepaint.end.tooltips_index;
+            let scratch_nodes = scratch.dispatch_tree.len();
+            let rendered = &mut self.rendered_frame;
+            if listeners.len() == scratch.mouse_listeners.len()
+                && listeners.end <= rendered.mouse_listeners.len()
+                && cursors.len() == scratch.cursor_styles.len()
+                && cursors.end <= rendered.cursor_styles.len()
+                && inputs.len() == scratch.input_handlers.len()
+                && inputs.end <= rendered.input_handlers.len()
+                && tooltips.len() == scratch.tooltip_requests.len()
+                && tooltips.end <= rendered.tooltip_requests.len()
+                && rendered.dispatch_tree.replace_paint_listeners(
+                    recorded_prepaint.start.dispatch_tree_index
+                        ..recorded_prepaint.end.dispatch_tree_index,
+                    &mut scratch.dispatch_tree,
+                    0..scratch_nodes,
+                )
+            {
+                for (slot, listener) in rendered.mouse_listeners[listeners]
+                    .iter_mut()
+                    .zip(scratch.mouse_listeners.drain(..))
+                {
+                    *slot = listener;
+                }
+                for (slot, cursor) in rendered.cursor_styles[cursors]
+                    .iter_mut()
+                    .zip(scratch.cursor_styles.drain(..))
+                {
+                    *slot = cursor;
+                }
+                for (slot, handler) in rendered.input_handlers[inputs]
+                    .iter_mut()
+                    .zip(scratch.input_handlers.drain(..))
+                {
+                    *slot = handler;
+                }
+                for (slot, tooltip) in rendered.tooltip_requests[tooltips]
+                    .iter_mut()
+                    .zip(scratch.tooltip_requests.drain(..))
+                {
+                    *slot = tooltip;
+                }
+                patched = true;
+            }
+        }
         scratch.clear();
         self.isolated_scratch = Some(scratch);
+        if !resized && !patched {
+            // The layer holds the new content, but the walk's listeners do not
+            // match it: let the ancestors rebuild around it.
+            crate::render_stats::count("isolated view: fell back (structure changed)");
+            self.invalidator.set_phase(phase);
+            return false;
+        }
 
         if resized {
+            // Remember the measured height now, so the ancestors lay out with it
+            // in this frame. Left to the ordinary path, they would use the old
+            // height, notice the difference and draw a second frame.
+            if let Some(height) = measured {
+                self.invalidator.set_phase(DrawPhase::Prepaint);
+                crate::view::remember_view_height(&global_id, height, self);
+            }
+            crate::render_stats::count("isolated view: fell back (height changed)");
             self.invalidator.set_phase(phase);
             return false;
         }
@@ -512,6 +614,138 @@ mod tests {
         assert_eq!(counts.mid_renders.get(), mid, "an ancestor rendered");
     }
 
+
+    /// A view nested in an isolated one, with a reconciled row in a layer.
+    struct Inner {
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for Inner {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div().size_full().bg(crate::green())
+        }
+    }
+
+    struct Outer {
+        value: u32,
+        inner: Entity<Inner>,
+        row_builds: Rc<Cell<usize>>,
+    }
+
+    impl Render for Outer {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let builds = self.row_builds.clone();
+            div()
+                .w_full()
+                .h(px(40.))
+                .child(div().w(px(10.)).h(px(10.)).bg(if self.value % 2 == 0 {
+                    crate::red()
+                } else {
+                    blue()
+                }))
+                .child(
+                    AnyView::from(self.inner.clone())
+                        .cached(StyleRefinement::default().w(px(20.)).h(px(10.))),
+                )
+                .child(
+                    div().id("rows").layer().w(px(30.)).h(px(10.)).child(
+                        // Static: reconciled across rebuilds of `Outer`.
+                        div()
+                            .on_frame(move |_, _, _| builds.set(builds.get() + 1))
+                            .size_full()
+                            .bg(crate::yellow()),
+                    ),
+                )
+        }
+    }
+
+    struct OuterRoot {
+        outer: Entity<Outer>,
+    }
+
+    impl Render for OuterRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                AnyView::from(self.outer.clone())
+                    .cached(StyleRefinement::default().w(px(100.)).h(px(40.)))
+                    .isolated(),
+            )
+        }
+    }
+
+    /// Re-rendering an isolated view in place composites what is cached
+    /// inside it, as an ordinary rebuild does, instead of rebuilding it.
+    #[gpui::test]
+    fn an_isolated_rerender_composites_what_is_cached_inside_it(cx: &mut TestAppContext) {
+        if !crate::layer::layers_enabled() {
+            return;
+        }
+        let renders = Rc::new(Cell::new(0));
+        let row_builds = Rc::new(Cell::new(0));
+        let inner = cx.update(|cx| {
+            cx.new(|_| Inner {
+                renders: renders.clone(),
+            })
+        });
+        let outer = cx.update(|cx| {
+            cx.new(|_| Outer {
+                value: 0,
+                inner,
+                row_builds: row_builds.clone(),
+            })
+        });
+        let window = cx.open_window(size(px(400.), px(300.)), {
+            let outer = outer.clone();
+            move |_, _| OuterRoot { outer }
+        });
+        cx.run_until_parked();
+        let window: crate::AnyWindowHandle = window.into();
+        // The first notify moves the view from inline rendering to its boundary.
+        for value in 1..=2 {
+            outer.update(cx, |outer, cx| {
+                outer.value = value;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        }
+        for _ in 0..3 {
+            window.update(cx, |_, window, _| window.refresh_buffers()).unwrap();
+            cx.run_until_parked();
+        }
+        let _ordering = crate::render_stats::exclusive();
+        crate::render_stats::set_force_enabled(true);
+        let (before, builds_before) = (renders.get(), row_builds.get());
+        crate::render_stats::reset();
+        outer.update(cx, |outer, cx| {
+            outer.value = 3;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let counters = crate::render_stats::snapshot().counters;
+        crate::render_stats::set_force_enabled(false);
+        assert_eq!(
+            counters.get("isolated view: re-rendered in place").copied(),
+            Some(1),
+            "setup: the view re-renders in place"
+        );
+        assert_eq!(renders.get(), before, "the cached view inside was rendered again");
+        assert_eq!(
+            counters.get("instance: rebuilt").copied().unwrap_or(0),
+            0,
+            "the reconciled row inside was rebuilt"
+        );
+        // The walk that follows still replays the row's frame effect once.
+        assert_eq!(row_builds.get(), builds_before + 1);
+        // And what is drawn is still all there.
+        let report = window
+            .update(cx, |_, window, _| window.debug_layer_report())
+            .unwrap();
+        assert!(
+            report.matches("q").count() >= 3,
+            "the composited content is missing:\n{report}"
+        );
+    }
 
     struct NestedLeaf {
         value: u32,

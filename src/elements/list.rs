@@ -1476,9 +1476,9 @@ mod test {
 
     #[gpui::test]
     fn virtual_list_keeps_a_wheel_burst_then_releases_at_its_edge(cx: &mut TestAppContext) {
-        use crate::{AppContext, Context, IntoElement, ParentElement, Render, ScrollHandle,
+        use crate::{AppContext, Context, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
             StatefulInteractiveElement, Styled, Window, div, list, point, px, size};
-        let cx = cx.add_empty_window();
+
         let inner = super::ListState::new(5, super::ListAlignment::Top, px(20.)).measure_all();
         inner.set_smooth_scroll_enabled(false);
         let outer = ScrollHandle::new();
@@ -1491,9 +1491,14 @@ mod test {
                     .child(div().h(px(300.)).flex_none())
             }
         }
-        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
-            cx.new(|_| View(inner.clone(), outer.clone()))
+        // A real root view: a scroll redraws the window, which must keep these
+        // listeners.
+        let window = cx.open_window(size(px(100.), px(100.)), {
+            let (inner, outer) = (inner.clone(), outer.clone());
+            move |_, _| View(inner, outer)
         });
+        cx.run_until_parked();
+        let cx = &mut crate::VisualTestContext::from_window(window.into(), cx);
         let wheel = |cx: &mut crate::VisualTestContext, amount| {
             cx.simulate_event(ScrollWheelEvent {
                 position: point(px(5.), px(5.)),

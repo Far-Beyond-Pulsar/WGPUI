@@ -152,6 +152,13 @@ fn common_copy_extent(
     }
 }
 
+/// Whether a scene's flat arrays have to be written into the shared fixed
+/// buffers: unless they already hold exactly that finished scene. Zero names a
+/// scene still being built, which is always written.
+fn legacy_upload_needed(held: u64, scene: u64) -> bool {
+    scene == 0 || held != scene
+}
+
 fn slab_shader_source(name: &str, group: u32, body: &'static str) -> std::borrow::Cow<'static, str> {
     let mut source = include_str!("shaders/slab_transform.wgsl")
         .replace("{SLAB_TRANSFORM_GROUP}", &group.to_string());
@@ -2279,15 +2286,11 @@ impl RenderingParameters {
     }
 }
 
-/// Cached bounds information for fast surface blitting
-#[derive(Clone, Debug)]
-struct SurfaceBoundsEntry {
-    /// Screen-space bounds where the surface should be rendered
-    screen_bounds: geometry::Bounds<Pixels>,
-    /// Content mask for clipping
-    content_mask: geometry::Bounds<Pixels>,
-    /// Layout version when these bounds were computed (for staleness detection)
-    layout_version: u64,
+/// The image a frame is drawn into, from [`WgpuRenderer::acquire`].
+pub(crate) struct AcquiredFrame {
+    /// The swapchain image; `None` for a headless renderer.
+    surface_texture: Option<wgpu::SurfaceTexture>,
+    frame_texture: wgpu::Texture,
 }
 
 /// Maximum nesting depth supported for CSS-style content `filter` groups
@@ -2349,6 +2352,8 @@ pub struct WgpuRenderer {
     context: Arc<WgpuContext>,
     surface: Option<wgpu::Surface<'static>>,
     window: Option<Arc<winit::window::Window>>,
+    /// See [`Self::set_recreates_lost_surface`].
+    recreates_lost_surface: bool,
     needs_full_redraw: bool,
     headless_target: Option<wgpu::Texture>,
     surface_configuration: wgpu::SurfaceConfiguration,
@@ -2385,12 +2390,6 @@ pub struct WgpuRenderer {
     group_textures: Vec<wgpu::Texture>,
     group_views: Vec<wgpu::TextureView>,
 
-    // Bounds cache for fast surface blitting without compositor
-    surface_bounds_cache: Arc<Mutex<HashMap<SurfaceId, SurfaceBoundsEntry>>>,
-
-    // Layout version counter (incremented when compositor runs)
-    layout_version: Arc<AtomicU64>,
-
     // Per-layer persistent slab state (spec #94). The registry owns the
     // allocator and residency decisions; the buffers are the grow-only
     // storage the registry's ranges index into. Clean layers upload nothing;
@@ -2426,9 +2425,8 @@ pub struct WgpuRenderer {
 
     // Timestamp-query manager for flamegraph GPU capture (issue #57). Lazily
     // allocated only while a GPU-capturing session is active, so VRAM/setup
-    // cost is zero otherwise. `blit_surfaces_direct` is a `&self` method, so
-    // this needs shared-mutable access via `parking_lot::Mutex` rather than a
-    // plain field.
+    // cost is zero otherwise. Behind a `parking_lot::Mutex` so `&self` paths
+    // can reserve timestamps rather than needing a plain `&mut` field.
     #[cfg(feature = "flamegraph")]
     gpu_query_manager: parking_lot::Mutex<Option<crate::flamegraph_gpu::GpuQueryManager>>,
 
@@ -2454,7 +2452,9 @@ struct PendingFrameCapture {
 }
 
 impl WgpuRenderer {
-    pub fn new(
+    /// A renderer for `window` whose swapchain is made but not configured
+    /// yet ([`Self::configure_surface`]).
+    pub(crate) fn new_unconfigured(
         context: Arc<WgpuContext>,
         window: Arc<winit::window::Window>,
         atlas: Arc<WgpuAtlas>,
@@ -2532,11 +2532,80 @@ impl WgpuRenderer {
             uncapped_present_mode,
         );
         renderer.window = Some(window);
+        Ok(renderer)
+    }
+
+    /// A renderer for `window` with its swapchain configured, ready to draw.
+    pub fn new(
+        context: Arc<WgpuContext>,
+        window: Arc<winit::window::Window>,
+        atlas: Arc<WgpuAtlas>,
+        width: u32,
+        height: u32,
+        path_sample_count: u32,
+    ) -> anyhow::Result<Self> {
+        let renderer =
+            Self::new_unconfigured(context, window, atlas, width, height, path_sample_count)?;
         anyhow::ensure!(
             renderer.reconfigure_surface(),
             "Failed to configure window surface"
         );
         Ok(renderer)
+    }
+
+    /// Configure the swapchain made by [`Self::new_unconfigured`]. The
+    /// threaded compositor does this on its own thread, so the UI thread
+    /// never takes the submit gate's write side (a present on the compositor
+    /// may be waiting for the UI thread's message loop).
+    pub(crate) fn configure_surface(&self) -> bool {
+        self.reconfigure_surface()
+    }
+
+    /// The window this renderer presents to, handed back so it is dropped on
+    /// the thread that made it.
+    pub(crate) fn take_window(&mut self) -> Option<Arc<winit::window::Window>> {
+        self.window.take()
+    }
+
+    /// Whether the window has an area to draw into (not minimized). A
+    /// headless renderer always has.
+    pub(crate) fn has_drawable_area(&self) -> bool {
+        match &self.window {
+            Some(window) => {
+                let size = window.inner_size();
+                size.width > 0 && size.height > 0
+            }
+            None => true,
+        }
+    }
+
+    /// Whether this renderer's device was lost.
+    pub(crate) fn is_device_lost(&self) -> bool {
+        self.context.is_lost()
+    }
+
+    /// Whether a lost swapchain may be made again by this renderer. The
+    /// threaded compositor says no: a surface is made on the window's thread
+    /// (required on macOS), so it hands the window back for a new renderer.
+    pub(crate) fn set_recreates_lost_surface(&mut self, recreates: bool) {
+        self.recreates_lost_surface = recreates;
+    }
+
+    /// The swapchain was lost and not made again (see
+    /// [`Self::set_recreates_lost_surface`]).
+    pub(crate) fn surface_missing(&self) -> bool {
+        self.surface.is_none() && self.headless_target.is_none()
+    }
+
+    /// Deliver element captures whose readback finished, without drawing.
+    /// Never waits on the GPU. Returns whether any are still pending.
+    pub(crate) fn poll_pending_captures(&mut self) -> bool {
+        if self.pending_frame_captures.is_empty() {
+            return false;
+        }
+        let _ = self.context.device.poll(wgpu::PollType::Poll);
+        self.harvest_frame_captures();
+        !self.pending_frame_captures.is_empty()
     }
 
     /// A renderer with no window: every frame is drawn exactly as a windowed
@@ -2612,6 +2681,8 @@ impl WgpuRenderer {
     pub(crate) fn render_scene_fresh(&self, scene: &Scene) -> Vec<u8> {
         let (width, height) = self.frame_size();
         let mut fresh = Self::new_headless(self.context.clone(), self.atlas.clone(), width, height);
+        // Upload again rather than trusting what is in the shared buffers.
+        self.context.uploaded_scene.store(0, Ordering::Relaxed);
         fresh.draw(scene, Vec::new());
         fresh.read_back_frame()
     }
@@ -2650,7 +2721,7 @@ impl WgpuRenderer {
             }
         }
         for surface in &scene.surfaces {
-            if let crate::SurfaceContent::Layer(layer_id, key) = &surface.content {
+            if let crate::SurfaceContent::Layer(layer_id, key, _) = &surface.content {
                 writeln!(
                     out,
                     "layer surface {layer_id:?} ({key:?}) bounds {:?}: texture {}",
@@ -2868,6 +2939,7 @@ impl WgpuRenderer {
             context: context.clone(),
             surface,
             window: None,
+            recreates_lost_surface: true,
             needs_full_redraw: true,
             headless_target: None,
             surface_configuration,
@@ -2888,8 +2960,6 @@ impl WgpuRenderer {
             backdrop_blur_texture_view: Some(backdrop_blur_texture_view),
             group_textures,
             group_views,
-            surface_bounds_cache: Arc::new(Mutex::new(HashMap::new())),
-            layout_version: Arc::new(AtomicU64::new(0)),
             slab_registry: SlabRegistry::new(),
             slab_buffers,
             slab_group_cache: SlabGroupCache::default(),
@@ -2911,8 +2981,7 @@ impl WgpuRenderer {
     /// Reserve a timestamp-write pair against the current flamegraph GPU
     /// capture generation, if one is active and actively recording a frame.
     /// Returns `None` (cheaply, no wgpu resource allocation) otherwise, e.g.
-    /// when no capture is running, or when `blit_surfaces_direct` runs
-    /// outside a `draw()`-initiated frame.
+    /// when no capture is running or no frame is being recorded.
     #[cfg(feature = "flamegraph")]
     fn reserve_gpu_timestamps(
         &self,
@@ -2955,6 +3024,9 @@ impl WgpuRenderer {
 
     fn acquire_surface_texture(&mut self) -> Option<wgpu::SurfaceTexture> {
         if self.surface.is_none() {
+            if !self.recreates_lost_surface {
+                return None;
+            }
             match self.context.instance.create_surface(self.window.as_ref()?.clone()) {
                 Ok(surface) => self.surface = Some(surface),
                 Err(error) => {
@@ -2971,7 +3043,12 @@ impl WgpuRenderer {
             .context
             .device
             .push_error_scope(wgpu::ErrorFilter::Validation);
-        let texture = self.surface.as_ref()?.get_current_texture();
+        let texture = {
+            // Blocks until the presentation engine frees an image: under
+            // vsync this is waiting, not work, and needs its own name.
+            wgpui_scope!("wgpui: acquire swapchain");
+            self.surface.as_ref()?.get_current_texture()
+        };
         #[cfg(not(target_family = "wasm"))]
         if let Some(error) = pollster::block_on(error_scope.pop()) {
             log::error!("Failed to acquire window surface texture: {error}");
@@ -2997,10 +3074,6 @@ impl WgpuRenderer {
                     return None;
                 }
                 drop(self.surface.take());
-                self.surface_bounds_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear();
             }
             CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => {}
             error => {
@@ -3541,25 +3614,55 @@ impl WgpuRenderer {
         }
     }
 
+    /// Draw `scene` now: [`Self::acquire`], reclaim atlas pages retired
+    /// before the scene was built, then [`Self::render`]. What the compositor
+    /// core does in steps; for callers that hold a renderer of their own.
     pub fn draw(
         &mut self,
         scene: &Scene,
         captures: Vec<crate::platform::FrameCaptureRequest>,
     ) {
-        wgpui_scope!("wgpui: renderer draw");
+        if let Some(acquired) = self.acquire() {
+            self.atlas.reclaim(scene.generation);
+            self.render(acquired, scene, captures);
+        }
+    }
+
+    /// Get the image the next frame is drawn into: the swapchain's (blocks
+    /// under vsync until one is free) or the headless target. `None` skips
+    /// the frame (minimized, occluded, outdated); nothing was consumed, so
+    /// it can be retried intact.
+    pub(crate) fn acquire(&mut self) -> Option<AcquiredFrame> {
         self.harvest_frame_captures();
         self.sync_present_mode();
         self.needs_full_redraw = true;
-        // Acquire before consuming uploads so a skipped frame can be retried intact.
-        let (surface_texture, frame_texture) = if let Some(target) = &self.headless_target {
-            (None, target.clone())
-        } else {
-            let Some(texture) = self.acquire_surface_texture() else {
-                return;
-            };
-            let frame_texture = texture.texture.clone();
-            (Some(texture), frame_texture)
-        };
+        if let Some(target) = &self.headless_target {
+            return Some(AcquiredFrame {
+                surface_texture: None,
+                frame_texture: target.clone(),
+            });
+        }
+        let texture = self.acquire_surface_texture()?;
+        Some(AcquiredFrame {
+            frame_texture: texture.texture.clone(),
+            surface_texture: Some(texture),
+        })
+    }
+
+    /// Encode `scene` into `acquired`, submit and present it.
+    pub(crate) fn render(
+        &mut self,
+        acquired: AcquiredFrame,
+        scene: &Scene,
+        captures: Vec<crate::platform::FrameCaptureRequest>,
+    ) {
+        wgpui_scope!("wgpui: renderer draw");
+        let AcquiredFrame {
+            surface_texture,
+            frame_texture,
+        } = acquired;
+        // External surfaces that show a frame they had not shown before.
+        let mut surface_frames_shown = 0u32;
         log::trace!("Renderer::draw: starting frame");
 
         let mut command_encoder =
@@ -3725,134 +3828,155 @@ impl WgpuRenderer {
                 self.uploaded_globals = Some(globals);
             }
 
-            if !scene.quads.is_empty() {
-                let data = bytemuck::cast_slice(&scene.quads);
-                ensure_buffer_size(
-                    &self.context.device,
-                    &self.context.quads_buffer,
-                    data.len() as u64,
-                    "Quads Buffer",
-                    wgpu::BufferUsages::VERTEX
-                        | wgpu::BufferUsages::COPY_DST
-                        | wgpu::BufferUsages::STORAGE,
-                );
-                self.context
-                    .queue
-                    .write_buffer(&self.context.quads_buffer.lock(), 0, data);
-            }
-            if !scene.shadows.is_empty() {
-                let data = bytemuck::cast_slice(&scene.shadows);
-                ensure_buffer_size(
-                    &self.context.device,
-                    &self.context.shadows_buffer,
-                    data.len() as u64,
-                    "Shadows Buffer",
-                    wgpu::BufferUsages::VERTEX
-                        | wgpu::BufferUsages::COPY_DST
-                        | wgpu::BufferUsages::STORAGE,
-                );
-                self.context
-                    .queue
-                    .write_buffer(&self.context.shadows_buffer.lock(), 0, data);
-            }
-            if !scene.backdrop_filters.is_empty() {
-                let data = bytemuck::cast_slice(&scene.backdrop_filters);
-                ensure_buffer_size(
-                    &self.context.device,
-                    &self.context.backdrop_filters_buffer,
-                    data.len() as u64,
-                    "Backdrop Filters Buffer",
-                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                );
-                self.context.queue.write_buffer(
-                    &self.context.backdrop_filters_buffer.lock(),
-                    0,
-                    data,
-                );
-            }
-            if !scene.underlines.is_empty() {
-                let data = bytemuck::cast_slice(&scene.underlines);
-                ensure_buffer_size(
-                    &self.context.device,
-                    &self.context.underlines_buffer,
-                    data.len() as u64,
-                    "Underlines Buffer",
-                    wgpu::BufferUsages::VERTEX
-                        | wgpu::BufferUsages::COPY_DST
-                        | wgpu::BufferUsages::STORAGE,
-                );
-                self.context.queue.write_buffer(
-                    &self.context.underlines_buffer.lock(),
-                    0,
-                    data,
-                );
-            }
-            if !scene.monochrome_sprites.is_empty() {
-                let data = bytemuck::cast_slice(&scene.monochrome_sprites);
-                ensure_buffer_size(
-                    &self.context.device,
-                    &self.context.mono_sprites_buffer,
-                    data.len() as u64,
-                    "Monosprites Buffer",
-                    wgpu::BufferUsages::VERTEX
-                        | wgpu::BufferUsages::COPY_DST
-                        | wgpu::BufferUsages::STORAGE,
-                );
-                self.context.queue.write_buffer(
-                    &self.context.mono_sprites_buffer.lock(),
-                    0,
-                    data,
-                );
-            }
-            if !scene.polychrome_sprites.is_empty() {
-                let data = bytemuck::cast_slice(&scene.polychrome_sprites);
-                ensure_buffer_size(
-                    &self.context.device,
-                    &self.context.poly_sprites_buffer,
-                    data.len() as u64,
-                    "Poly Sprites Buffer",
-                    wgpu::BufferUsages::VERTEX
-                        | wgpu::BufferUsages::COPY_DST
-                        | wgpu::BufferUsages::STORAGE,
-                );
-                self.context.queue.write_buffer(
-                    &self.context.poly_sprites_buffer.lock(),
-                    0,
-                    data,
-                );
-            }
-
-            // Build flat vertex array for all paths (color + content mask baked per-vertex)
-            let mut flat_path_vertices: Vec<GpuPathVertex> = Vec::new();
-            for path in &scene.paths {
-                let color = path.color.solid;
-                let cm = &path.content_mask.bounds;
-                let cm_origin = [cm.origin.x.0, cm.origin.y.0];
-                let cm_size = [cm.size.width.0, cm.size.height.0];
-                for vertex in &path.vertices {
-                    flat_path_vertices.push(GpuPathVertex {
-                        xy_position: [vertex.xy_position.x.0, vertex.xy_position.y.0],
-                        st_position: [vertex.st_position.x, vertex.st_position.y],
-                        hsla: [color.h, color.s, color.l, color.a],
-                        content_mask_origin: cm_origin,
-                        content_mask_size: cm_size,
-                    });
+            // A scene presented again (a new viewport frame under an unchanged
+            // UI) is already in these buffers, byte for byte.
+            let held = self.context.uploaded_scene.load(Ordering::Relaxed);
+            if legacy_upload_needed(held, scene.generation) {
+                wgpui_scope!("wgpui: legacy array upload");
+                if !scene.quads.is_empty() {
+                    let data = bytemuck::cast_slice(&scene.quads);
+                    ensure_buffer_size(
+                        &self.context.device,
+                        &self.context.quads_buffer,
+                        data.len() as u64,
+                        "Quads Buffer",
+                        wgpu::BufferUsages::VERTEX
+                            | wgpu::BufferUsages::COPY_DST
+                            | wgpu::BufferUsages::STORAGE,
+                    );
+                    self.context
+                        .queue
+                        .write_buffer(&self.context.quads_buffer.lock(), 0, data);
                 }
-            }
-            if !flat_path_vertices.is_empty() {
-                let data = bytemuck::cast_slice(&flat_path_vertices);
-                ensure_buffer_size(
-                    &self.context.device,
-                    &self.context.paths_vertices_buffer,
-                    data.len() as u64,
-                    "Path Vertices Buffer",
-                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                );
-                self.context.queue.write_buffer(
-                    &self.context.paths_vertices_buffer.lock(),
-                    0,
-                    data,
-                );
+                if !scene.shadows.is_empty() {
+                    let data = bytemuck::cast_slice(&scene.shadows);
+                    ensure_buffer_size(
+                        &self.context.device,
+                        &self.context.shadows_buffer,
+                        data.len() as u64,
+                        "Shadows Buffer",
+                        wgpu::BufferUsages::VERTEX
+                            | wgpu::BufferUsages::COPY_DST
+                            | wgpu::BufferUsages::STORAGE,
+                    );
+                    self.context
+                        .queue
+                        .write_buffer(&self.context.shadows_buffer.lock(), 0, data);
+                }
+                if !scene.backdrop_filters.is_empty() {
+                    let data = bytemuck::cast_slice(&scene.backdrop_filters);
+                    ensure_buffer_size(
+                        &self.context.device,
+                        &self.context.backdrop_filters_buffer,
+                        data.len() as u64,
+                        "Backdrop Filters Buffer",
+                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    );
+                    self.context.queue.write_buffer(
+                        &self.context.backdrop_filters_buffer.lock(),
+                        0,
+                        data,
+                    );
+                }
+                if !scene.underlines.is_empty() {
+                    let data = bytemuck::cast_slice(&scene.underlines);
+                    ensure_buffer_size(
+                        &self.context.device,
+                        &self.context.underlines_buffer,
+                        data.len() as u64,
+                        "Underlines Buffer",
+                        wgpu::BufferUsages::VERTEX
+                            | wgpu::BufferUsages::COPY_DST
+                            | wgpu::BufferUsages::STORAGE,
+                    );
+                    self.context.queue.write_buffer(
+                        &self.context.underlines_buffer.lock(),
+                        0,
+                        data,
+                    );
+                }
+                if !scene.monochrome_sprites.is_empty() {
+                    let data = bytemuck::cast_slice(&scene.monochrome_sprites);
+                    ensure_buffer_size(
+                        &self.context.device,
+                        &self.context.mono_sprites_buffer,
+                        data.len() as u64,
+                        "Monosprites Buffer",
+                        wgpu::BufferUsages::VERTEX
+                            | wgpu::BufferUsages::COPY_DST
+                            | wgpu::BufferUsages::STORAGE,
+                    );
+                    self.context.queue.write_buffer(
+                        &self.context.mono_sprites_buffer.lock(),
+                        0,
+                        data,
+                    );
+                }
+                if !scene.polychrome_sprites.is_empty() {
+                    let data = bytemuck::cast_slice(&scene.polychrome_sprites);
+                    ensure_buffer_size(
+                        &self.context.device,
+                        &self.context.poly_sprites_buffer,
+                        data.len() as u64,
+                        "Poly Sprites Buffer",
+                        wgpu::BufferUsages::VERTEX
+                            | wgpu::BufferUsages::COPY_DST
+                            | wgpu::BufferUsages::STORAGE,
+                    );
+                    self.context.queue.write_buffer(
+                        &self.context.poly_sprites_buffer.lock(),
+                        0,
+                        data,
+                    );
+                }
+
+                // Build flat vertex array for all paths (color + content mask baked per-vertex)
+                let mut flat_path_vertices: Vec<GpuPathVertex> = Vec::new();
+                for path in &scene.paths {
+                    let color = path.color.solid;
+                    let cm = &path.content_mask.bounds;
+                    let cm_origin = [cm.origin.x.0, cm.origin.y.0];
+                    let cm_size = [cm.size.width.0, cm.size.height.0];
+                    for vertex in &path.vertices {
+                        flat_path_vertices.push(GpuPathVertex {
+                            xy_position: [vertex.xy_position.x.0, vertex.xy_position.y.0],
+                            st_position: [vertex.st_position.x, vertex.st_position.y],
+                            hsla: [color.h, color.s, color.l, color.a],
+                            content_mask_origin: cm_origin,
+                            content_mask_size: cm_size,
+                        });
+                    }
+                }
+                if !flat_path_vertices.is_empty() {
+                    let data = bytemuck::cast_slice(&flat_path_vertices);
+                    ensure_buffer_size(
+                        &self.context.device,
+                        &self.context.paths_vertices_buffer,
+                        data.len() as u64,
+                        "Path Vertices Buffer",
+                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    );
+                    self.context.queue.write_buffer(
+                        &self.context.paths_vertices_buffer.lock(),
+                        0,
+                        data,
+                    );
+                }
+                if crate::render_stats::enabled() {
+                    let bytes = std::mem::size_of_val(&scene.quads[..])
+                        + std::mem::size_of_val(&scene.shadows[..])
+                        + std::mem::size_of_val(&scene.backdrop_filters[..])
+                        + std::mem::size_of_val(&scene.underlines[..])
+                        + std::mem::size_of_val(&scene.monochrome_sprites[..])
+                        + std::mem::size_of_val(&scene.polychrome_sprites[..])
+                        + std::mem::size_of_val(&flat_path_vertices[..]);
+                    crate::render_stats::add("upload: legacy bytes", bytes as u64);
+                }
+                self.context
+                    .uploaded_scene
+                    .store(scene.generation, Ordering::Relaxed);
+            } else {
+                crate::render_stats::count("frame: legacy uploads skipped");
             }
 
             // Slab span resolution happens inside the upload timer's scope: it is
@@ -3862,11 +3986,6 @@ impl WgpuRenderer {
 
             drop(gpu_upload_timer);
         }
-
-        // Increment layout version - all bounds caches are now fresh
-        // IMPORTANT: Only increment after successful swapchain acquisition
-        // If we skip the frame, bounds remain valid
-        self.layout_version.fetch_add(1, Ordering::Release);
 
         // Slab bind state comes from the frame-to-frame cache, which needs
         // `&mut` access to the cache field — built before the legacy buffer
@@ -4022,6 +4141,7 @@ impl WgpuRenderer {
             });
 
         {
+            wgpui_scope!("wgpui: encode passes");
             #[cfg(feature = "flamegraph")]
             let flamegraph_main_pass =
                 self.reserve_gpu_timestamps(crate::SpanName::Static("main"), crate::GpuPassKind::Main);
@@ -4821,12 +4941,14 @@ impl WgpuRenderer {
                                 // a stale buffer whenever the producer skipped a frame — engine
                                 // lock contention or a pending resize — and the canvas strobes.
                                 // The gate holds the current display buffer until a real frame is
-                                // ready. The fast-blit path (Path B) is already gated via
-                                // redraw_pending, so it keeps using the unconditional swap.
-                                let _swapped = self
+                                // ready.
+                                if self
                                     .context
                                     .surface_registry
-                                    .swap_ready_display_if_new(*surface_id);
+                                    .swap_ready_display_if_new(*surface_id)
+                                {
+                                    surface_frames_shown += 1;
+                                }
 
                                 if let Some(view) =
                                     self.context.surface_registry.front_view(*surface_id)
@@ -4861,45 +4983,6 @@ impl WgpuRenderer {
                                         _pad: [0; 3],
                                         _tail_pad: [0; 4],
                                     };
-
-                                    // Cache bounds for fast surface blitting
-                                    // Surface bounds are in ScaledPixels (f32), store as Pixels for caching
-                                    self.surface_bounds_cache.lock().unwrap().insert(
-                                        *surface_id,
-                                        SurfaceBoundsEntry {
-                                            screen_bounds: geometry::Bounds {
-                                                origin: geometry::Point {
-                                                    x: Pixels(surface.bounds.origin.x.0),
-                                                    y: Pixels(surface.bounds.origin.y.0),
-                                                },
-                                                size: geometry::Size {
-                                                    width: Pixels(surface.bounds.size.width.0),
-                                                    height: Pixels(surface.bounds.size.height.0),
-                                                },
-                                            },
-                                            content_mask: geometry::Bounds {
-                                                origin: geometry::Point {
-                                                    x: Pixels(
-                                                        surface.content_mask.bounds.origin.x.0,
-                                                    ),
-                                                    y: Pixels(
-                                                        surface.content_mask.bounds.origin.y.0,
-                                                    ),
-                                                },
-                                                size: geometry::Size {
-                                                    width: Pixels(
-                                                        surface.content_mask.bounds.size.width.0,
-                                                    ),
-                                                    height: Pixels(
-                                                        surface.content_mask.bounds.size.height.0,
-                                                    ),
-                                                },
-                                            },
-                                            layout_version: self
-                                                .layout_version
-                                                .load(Ordering::Acquire),
-                                        },
-                                    );
 
                                     let params_buffer = self.context.device.create_buffer_init(
                                         &wgpu::util::BufferInitDescriptor {
@@ -4979,7 +5062,8 @@ impl WgpuRenderer {
 
                                     seen_surfaces.push(*surface_id);
                                 }
-                            } else if let crate::SurfaceContent::Layer(layer_id, layer_key) = &surface.content
+                            } else if let crate::SurfaceContent::Layer(layer_id, layer_key, token) =
+                                &surface.content
                             {
                                 // #96: composite a texture-retained layer's
                                 // persistent texture. The surface's bounds are
@@ -4987,13 +5071,23 @@ impl WgpuRenderer {
                                 // element's scroll); the content mask clips to
                                 // the layer's visible rect, so margin content
                                 // never paints outside the layer.
-                                let Some(entry) = self.layer_textures.get_mut(layer_id) else {
+                                //
+                                // A texture holding another content generation
+                                // is as good as missing: the scene that baked
+                                // the current one never reached the renderer
+                                // (replaced before it was drawn), and nothing
+                                // would bake it again.
+                                let Some(entry) = self
+                                    .layer_textures
+                                    .get_mut(layer_id)
+                                    .filter(|entry| entry.content_token == *token)
+                                else {
                                     // Skipped content always comes with a re-record:
                                     // nothing else is guaranteed to rebuild it.
                                     self.slab_registry.request_rerecord([*layer_key]);
                                     log::trace!(
-                                        "layer texture for {layer_id:?} missing at composite; \
-                                         re-record requested"
+                                        "layer texture for {layer_id:?} missing or stale at \
+                                         composite; re-record requested"
                                     );
                                     continue;
                                 };
@@ -5212,9 +5306,13 @@ impl WgpuRenderer {
         // themselves (`WgpuSurfaceHandle::submit_lock`; a headset's calls).
         // Recursive: a paint callback may already hold it.
         let queue_use = self.context.gpu_submit_lock.read_recursive();
+        let commands = {
+            wgpui_scope!("wgpui: encoder finish (draw)");
+            command_encoder.finish()
+        };
         {
             wgpui_scope!("wgpui: queue.submit (draw)");
-            self.context.queue.submit(Some(command_encoder.finish()));
+            self.context.queue.submit(Some(commands));
         }
         crate::texture_export::ExportCopies::publish(pending_exports);
         for pending in &new_frame_captures {
@@ -5227,9 +5325,11 @@ impl WgpuRenderer {
         log::trace!("Renderer::draw: presenting surface");
         {
             wgpui_scope!("wgpui: queue.present (draw)");
+            let present_started = crate::time_ext::Instant::now();
             if let Some(surface_texture) = surface_texture {
                 self.context.queue.present(surface_texture);
             }
+            crate::present_timing::record(present_started.elapsed(), surface_frames_shown);
         }
         drop(queue_use);
 
@@ -5261,240 +5361,9 @@ impl WgpuRenderer {
         log::trace!("Renderer::draw: frame complete");
     }
 
-    /// Fast path: blit all visible surfaces in a single swapchain pass.
-    /// Returns true if successful, false if compositor should run.
-    pub fn blit_surfaces_direct(&mut self, pending_surfaces: &[SurfaceId]) -> bool {
-        if self.needs_full_redraw || pending_surfaces.is_empty() {
-            return false;
-        }
-
-        let layout_version = self.layout_version.load(Ordering::Acquire);
-        let mut visible_surfaces = {
-            let cache = self.surface_bounds_cache.lock().unwrap();
-
-            // Fast path is valid only when bounds are current.
-            if cache
-                .values()
-                .any(|entry| entry.layout_version != layout_version)
-            {
-                return false;
-            }
-
-            // Every pending surface must be currently visible with cached bounds.
-            if pending_surfaces
-                .iter()
-                .any(|surface_id| !cache.contains_key(surface_id))
-            {
-                return false;
-            }
-
-            cache
-                .iter()
-                .map(|(surface_id, entry)| (*surface_id, entry.screen_bounds, entry.content_mask))
-                .collect::<Vec<_>>()
-        };
-
-        if visible_surfaces.is_empty() {
-            return false;
-        }
-
-        // Keep deterministic ordering.
-        visible_surfaces.sort_unstable_by_key(|(surface_id, _, _)| surface_id.0);
-
-        // Flip ready -> display for surfaces that actually rendered new frames.
-        for surface_id in pending_surfaces {
-            let _ = self
-                .context
-                .surface_registry
-                .swap_ready_display(&self.context.device, *surface_id);
-        }
-
-        let Some(surface_texture) = self.acquire_surface_texture() else {
-            return false;
-        };
-
-        let mut encoder =
-            self.context
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("fast_surface_blit"),
-                });
-        let swapchain_view = surface_texture
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-
-        // An acquired swapchain image holds whatever was last drawn into that
-        // particular image (or nothing, on flip-discard swapchains), not the
-        // last presented frame. Start from the last full composite.
-        let Some(persistent_framebuffer) = self.persistent_framebuffer.as_ref() else {
-            return false;
-        };
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: persistent_framebuffer,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: &surface_texture.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            common_copy_extent(
-                self.surface_configuration.width,
-                self.surface_configuration.height,
-                persistent_framebuffer,
-                &surface_texture.texture,
-            ),
-        );
-
-        {
-            // Only gets a timestamp span when a WgpuRenderer::draw-initiated
-            // frame is still in its `Recording` state (see
-            // `GpuQueryManager::reserve_pair` and `reserve_gpu_timestamps`'s
-            // doc comment) — blit_surfaces_direct can also run outside any
-            // open frame (the no-compositor fast path bypasses `draw()`
-            // entirely), in which case this is `None` and the pass simply
-            // isn't captured this round.
-            #[cfg(feature = "flamegraph")]
-            let flamegraph_fast_blit_pass = self.reserve_gpu_timestamps(
-                crate::SpanName::Static("fast_surface_blit_pass"),
-                crate::GpuPassKind::FastSurfaceBlit,
-            );
-
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("fast_surface_blit_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &swapchain_view,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load, // Preserve existing swapchain content
-                        store: wgpu::StoreOp::Store,
-                    },
-                    resolve_target: None,
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                #[cfg(feature = "flamegraph")]
-                timestamp_writes: flamegraph_fast_blit_pass.as_ref().map(|reserved| reserved.writes()),
-                #[cfg(not(feature = "flamegraph"))]
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
-            pass.set_pipeline(&self.pipelines.surfaces_pipeline);
-            pass.set_bind_group(0, &self.pipelines.globals_bind_group, &[]);
-
-            // Keep views and params buffers alive until pass ends (bind groups reference them).
-            let mut surface_views = Vec::new();
-            let mut surface_param_buffers = Vec::new();
-
-            for (surface_id, screen_bounds, content_mask) in &visible_surfaces {
-                let Some(view) = self.context.surface_registry.front_view(*surface_id) else {
-                    return false;
-                };
-
-                let params = SurfaceParams {
-                    bounds: Bounds {
-                        origin: [screen_bounds.origin.x.0, screen_bounds.origin.y.0],
-                        size: [screen_bounds.size.width.0, screen_bounds.size.height.0],
-                    },
-                    content_mask: Bounds {
-                        origin: [content_mask.origin.x.0, content_mask.origin.y.0],
-                        size: [content_mask.size.width.0, content_mask.size.height.0],
-                    },
-                    color_conversion: u32::from(matches!(
-                        self.context
-                            .surface_registry
-                            .color_conversion(*surface_id),
-                        Some(crate::SurfaceColorConversion::LinearToSrgb)
-                    )),
-                    _pad: [0; 3],
-                    _tail_pad: [0; 4],
-                };
-
-                let params_buffer =
-                    self.context
-                        .device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("fast_blit_surface_params_buffer"),
-                            contents: bytemuck::bytes_of(&params),
-                            usage: wgpu::BufferUsages::UNIFORM,
-                        });
-
-                let surface_bind_group =
-                    self.context
-                        .device
-                        .create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("fast_blit_surface_bind_group"),
-                            layout: &self.pipelines.surfaces_bind_group_layout,
-                            entries: &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                        buffer: &params_buffer,
-                                        offset: 0,
-                                        size: None,
-                                    }),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: wgpu::BindingResource::TextureView(&view),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 2,
-                                    resource: wgpu::BindingResource::Sampler(&self.surface_sampler),
-                                },
-                            ],
-                        });
-
-                pass.set_bind_group(1, &surface_bind_group, &[]);
-                pass.draw(0..4, 0..1);
-                surface_views.push(view);
-                surface_param_buffers.push(params_buffer);
-            }
-        }
-
-        // As in `draw`: the submit and present use the queue.
-        let queue_use = self.context.gpu_submit_lock.read_recursive();
-        {
-            wgpui_scope!("wgpui: queue.submit (fast blit)");
-            self.context.queue.submit(Some(encoder.finish()));
-        }
-        {
-            wgpui_scope!("wgpui: queue.present (fast blit)");
-            self.context.queue.present(surface_texture);
-        }
-        drop(queue_use);
-
-        // Clear redraw flags only for surfaces that presented fresh frames.
-        for surface_id in pending_surfaces {
-            self.context
-                .surface_registry
-                .clear_redraw_pending(*surface_id);
-        }
-
-        true
-    }
-
-    /// Get list of surfaces that have pending redraws
-    pub fn get_pending_surfaces(&self) -> Option<Vec<SurfaceId>> {
-        let pending = self.context.surface_registry.get_pending_surfaces();
-        if pending.is_empty() {
-            None
-        } else {
-            Some(pending)
-        }
-    }
-
-    /// Present without running compositor (fast blit already updated swapchain)
-    pub fn present_framebuffer_only(&self) {
-        // NOTE: Fast blit already presented to swapchain, so this is a no-op
-        // When we implement persistent framebuffer properly, this will blit framebuffer → swapchain
-        log::trace!("Present framebuffer only (no compositor) - fast blit already presented");
-    }
+    /// A no-op: the UI's keep-alive present after input with nothing to draw.
+    /// Deleted with the UI-side keep-alive (`UI_COMPOSITOR_DESIGN.md`, step 6).
+    pub fn present_framebuffer_only(&self) {}
 
     /// Follow the process-wide "uncapped presentation" switch (see
     /// `render_stats::set_uncapped_presentation`): swap vsync `Fifo` for the best
@@ -5608,10 +5477,6 @@ impl WgpuRenderer {
             );
             self.slab_registry.request_rerecord(dropped_keys);
         }
-
-        // Invalidate bounds cache - all surface bounds are now stale
-        self.layout_version.fetch_add(1, Ordering::Release);
-        self.surface_bounds_cache.lock().unwrap().clear();
     }
 
     pub fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
@@ -5668,6 +5533,30 @@ impl WgpuRenderer {
         }
     }
 
+    /// The regions the next draw copies out, each as of the scene it is drawn
+    /// with; see [`crate::TextureExport`].
+    pub(crate) fn set_texture_export_snapshots(
+        &mut self,
+        exports: Vec<(crate::TextureExport, Option<crate::texture_export::ExportRegion>)>,
+    ) {
+        self.texture_exports.set_wanted(exports);
+    }
+
+    /// The regions the next draw copies out, as they are now.
+    pub(crate) fn set_texture_exports(&mut self, exports: &[crate::TextureExport]) {
+        self.set_texture_export_snapshots(
+            exports
+                .iter()
+                .map(|export| (export.clone(), export.region_snapshot()))
+                .collect(),
+        );
+    }
+
+    /// The atlas this renderer samples sprites from.
+    pub(crate) fn atlas(&self) -> &WgpuAtlas {
+        &self.atlas
+    }
+
     /// The live `wgpu::Device`/`Queue` backing this renderer, for callers
     /// that want to drive GPU work outside the normal frame path -- e.g.
     /// `flamegraph_replay::render_deep_capture_step` (Phase 6 of the
@@ -5677,11 +5566,6 @@ impl WgpuRenderer {
     /// `Clone` handles (wgpu itself reference-counts the underlying
     /// resources), so returning owned clones here is the idiomatic wgpu
     /// pattern, not a meaningful cost.
-    #[cfg(feature = "flamegraph")]
-    pub(crate) fn set_texture_exports(&mut self, exports: &[crate::TextureExport]) {
-        self.texture_exports.set_wanted(exports);
-    }
-
     pub(crate) fn gpu_device_and_queue(&self) -> (wgpu::Device, wgpu::Queue) {
         (self.context.device.clone(), self.context.queue.clone())
     }
@@ -5895,3 +5779,74 @@ impl Drop for WgpuRenderer {
 #[cfg(test)]
 #[path = "renderer_slab_tests.rs"]
 mod slab_tests;
+
+#[cfg(test)]
+mod legacy_upload_tests {
+    use super::{WgpuRenderer, legacy_upload_needed};
+    use crate::platform::cross::atlas::WgpuAtlas;
+    use crate::platform::cross::render_context::{WgpuContext, WgpuOptions};
+    use crate::scene::{Quad, Scene};
+    use crate::{Bounds, ContentMask, Hsla, ScaledPixels, point, size};
+    use std::sync::Arc;
+
+    #[test]
+    fn only_a_finished_scene_already_held_is_skipped() {
+        assert!(legacy_upload_needed(0, 0));
+        assert!(legacy_upload_needed(7, 0));
+        assert!(legacy_upload_needed(0, 7));
+        assert!(legacy_upload_needed(6, 7));
+        assert!(!legacy_upload_needed(7, 7));
+    }
+
+    fn scene_of(color: Hsla) -> Scene {
+        let bounds = Bounds {
+            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+            size: size(ScaledPixels(32.), ScaledPixels(32.)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: color.into(),
+            ..Quad::default()
+        });
+        scene.finish();
+        scene
+    }
+
+    #[test]
+    fn a_scene_generation_changes_with_its_contents() {
+        let mut scene = scene_of(crate::red());
+        let first = scene.generation;
+        assert_ne!(first, 0);
+        assert_ne!(scene_of(crate::red()).generation, first);
+        scene.clear();
+        assert_eq!(scene.generation, 0);
+    }
+
+    /// Two windows share the fixed buffers: skipping an upload must never
+    /// leave one drawing the other's primitives.
+    #[test]
+    fn renderers_sharing_buffers_draw_their_own_scenes() {
+        let Ok(context) = WgpuContext::new(&WgpuOptions::default()) else {
+            eprintln!("no wgpu adapter; skipping");
+            return;
+        };
+        let context = Arc::new(context);
+        let atlas = Arc::new(WgpuAtlas::new(context.clone()));
+        let mut first = WgpuRenderer::new_headless(context.clone(), atlas.clone(), 32, 32);
+        let mut second = WgpuRenderer::new_headless(context, atlas, 32, 32);
+        let red = scene_of(crate::red());
+        let blue = scene_of(crate::blue());
+
+        first.draw(&red, Vec::new());
+        let red_pixels = first.read_back_frame();
+        first.draw(&red, Vec::new());
+        assert_eq!(first.read_back_frame(), red_pixels, "presented again");
+
+        second.draw(&blue, Vec::new());
+        assert_ne!(second.read_back_frame(), red_pixels);
+        first.draw(&red, Vec::new());
+        assert_eq!(first.read_back_frame(), red_pixels, "after another window");
+    }
+}

@@ -23,6 +23,7 @@ impl WgpuAtlas {
             
             uploads: Vec::new(),
             destroyed_pages: Vec::new(),
+            retired: Vec::new(),
         }))
     }
 
@@ -43,6 +44,7 @@ impl WgpuAtlas {
         }
         state.tiles_by_key.clear();
         state.uploads.clear();
+        state.retired.clear();
         state.atlas_target = None;
         state.atlas_target_view = None;
         state.context = context;
@@ -162,34 +164,36 @@ impl PlatformAtlas for WgpuAtlas {
             Option<(Size<DevicePixels>, std::borrow::Cow<'a, [u8]>)>,
         >,
     ) -> anyhow::Result<Option<AtlasTile>> {
-        let mut atlas = self.0.lock();
-
-        match atlas.tiles_by_key.get(key) {
-            Some(tile) => {
+        {
+            let atlas = self.0.lock();
+            if let Some(tile) = atlas.tiles_by_key.get(key) {
                 #[cfg(feature = "flamegraph")]
                 crate::record_atlas_cache_hit();
-                Ok(Some(tile.clone()))
+                return Ok(Some(tile.clone()));
             }
-            None => Ok({
-                wgpui_scope!("new tile");
-                #[cfg(feature = "flamegraph")]
-                crate::record_atlas_cache_miss();
-
-                match build()? {
-                    Some((size, bytes)) => {
-                        let tile = atlas.allocate(size, key.texture_kind())?;
-                        #[cfg(feature = "flamegraph")]
-                        crate::record_atlas_tile_allocated();
-
-                        atlas.upload_texture(tile.texture_id, tile.bounds, &bytes);
-                        atlas.tiles_by_key.insert(key.clone(), tile.clone());
-
-                        Some(tile)
-                    }
-                    None => None,
-                }
-            }),
         }
+
+        wgpui_scope!("new tile");
+        #[cfg(feature = "flamegraph")]
+        crate::record_atlas_cache_miss();
+        // Rasterize without the lock: a glyph or image can take a while, and
+        // the renderer looks pages up under the same lock.
+        let Some((size, bytes)) = build()? else {
+            return Ok(None);
+        };
+
+        let mut atlas = self.0.lock();
+        // Someone else may have made the tile meanwhile; theirs stands.
+        if let Some(tile) = atlas.tiles_by_key.get(key) {
+            return Ok(Some(tile.clone()));
+        }
+        let tile = atlas.allocate(size, key.texture_kind())?;
+        #[cfg(feature = "flamegraph")]
+        crate::record_atlas_tile_allocated();
+
+        atlas.upload_texture(tile.texture_id, tile.bounds, &bytes);
+        atlas.tiles_by_key.insert(key.clone(), tile.clone());
+        Ok(Some(tile))
     }
 
     fn remove(&self, key: &AtlasKey) {
@@ -201,36 +205,92 @@ impl PlatformAtlas for WgpuAtlas {
         #[cfg(feature = "flamegraph")]
         crate::record_atlas_tile_evicted();
 
-        let Some(texture_slot) = atlas.storage[id.kind].textures.get_mut(id.index as usize) else {
+        let Some(Some(texture)) = atlas.storage[id.kind].textures.get_mut(id.index as usize)
+        else {
             return;
         };
-
-        if let Some(mut texture) = texture_slot.take() {
-            texture.decrement_ref_count();
-
-            if texture.is_unreferenced() {
-                atlas.storage[id.kind]
-                    .free_list
-                    .push(texture.id.index as usize);
-
-                // Only a destroyed page invalidates slab residency: its index
-                // is recycled for a new texture, so retained sprites pointing
-                // at it would sample unrelated content. A tile removed from a
-                // live page is never handed out again (its region is not
-                // returned to the allocator) and the texture is unchanged, so
-                // every other layer on the page still draws correctly.
-                // Reporting that case poisoned every retained layer sharing
-                // the page -- any panel with an icon or image went blank until
-                // it happened to re-render, whenever some other view dropped
-                // an image (image cache eviction, a color picker repainting).
-                atlas.destroyed_pages.push(id);
-
-                // Eagerly destroy to free GPU memory immediately.
-                texture.destroy(&atlas.context);
+        texture.decrement_ref_count();
+        if texture.is_unreferenced() && texture.retired_at.is_none() {
+            // A tile removed from a live page is never handed out again (its
+            // region is not returned to the allocator) and the texture is
+            // unchanged, so every other layer on the page still draws
+            // correctly; nothing is reported for it. Reporting that case
+            // poisoned every retained layer sharing the page -- any panel
+            // with an icon or image went blank until it happened to
+            // re-render, whenever some other view dropped an image.
+            //
+            // An emptied page is retired, not destroyed: a frame built before
+            // now may still be drawn and sample it. It takes no new tiles and
+            // keeps its index until [`WgpuAtlas::reclaim`] is called with a
+            // frame built after this.
+            //
+            // `WGPUI_ATLAS_RETIRE=0`: destroyed at once, as before retirement
+            // (frames already built then skip its sprites and re-record).
+            let epoch = if retire_pages() {
+                crate::shared_runtime::upcoming_surface_id()
             } else {
-                *texture_slot = Some(texture);
+                0
+            };
+            texture.retired_at = Some(epoch);
+            atlas.retired.push((epoch, id));
+            if epoch == 0 {
+                drop(atlas);
+                self.reclaim(0);
             }
         }
+    }
+}
+
+/// Whether emptied pages wait for [`WgpuAtlas::reclaim`] (the default) or are
+/// destroyed at once (`WGPUI_ATLAS_RETIRE=0`).
+fn retire_pages() -> bool {
+    static RETIRE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("WGPUI_ATLAS_RETIRE").map_or(true, |value| value != "0")
+    });
+    *RETIRE
+}
+
+impl WgpuAtlas {
+    /// Every frame from `epoch` on was built after the pages retired before
+    /// it: destroy those pages now, free their indices, and report them
+    /// destroyed so retained content that still names them is recorded
+    /// again (see [`Self::drain_destroyed_pages`]). Called when a frame of
+    /// that epoch is adopted for drawing, before it is drawn; no older frame
+    /// is drawn after that.
+    pub(crate) fn reclaim(&self, epoch: u64) {
+        let mut guard = self.0.lock();
+        let atlas = &mut *guard;
+        if atlas.retired.is_empty() {
+            return;
+        }
+        let mut index = 0;
+        while index < atlas.retired.len() {
+            let (retired_at, id) = atlas.retired[index];
+            if retired_at > epoch {
+                index += 1;
+                continue;
+            }
+            atlas.retired.swap_remove(index);
+            let list = &mut atlas.storage[id.kind];
+            let Some(slot) = list.textures.get_mut(id.index as usize) else {
+                continue;
+            };
+            // Only a destroyed page invalidates slab residency: its index is
+            // recycled for a new texture, so retained sprites pointing at it
+            // would sample unrelated content.
+            if let Some(texture) = slot.take() {
+                list.free_list.push(id.index as usize);
+                atlas.destroyed_pages.push(id);
+                // Dropped now: wgpu keeps it alive for work already submitted.
+                texture.destroy(&atlas.context);
+            }
+        }
+    }
+
+    /// Pages emptied but not reclaimed yet, with the epoch they retired at.
+    #[cfg(test)]
+    pub(crate) fn retired_pages(&self) -> Vec<(u64, AtlasTextureId)> {
+        self.0.lock().retired.clone()
     }
 }
 
@@ -244,6 +304,9 @@ struct WgpuAtlasState {
     /// Evictions not yet reported to the slab registry: destroyed pages and
     /// tiles freed from live pages, deduplicated at drain time.
     destroyed_pages: Vec<crate::AtlasTextureId>,
+    /// Emptied pages a frame built before them may still sample, with the
+    /// epoch they retired at; see [`WgpuAtlas::reclaim`].
+    retired: Vec<(u64, crate::AtlasTextureId)>,
 }
 
 impl WgpuAtlasState {
@@ -348,6 +411,7 @@ impl WgpuAtlasState {
             raw_view: texture_raw_view,
             format,
             live_atlas_keys: 0,
+            retired_at: None,
         };
 
         // If we popped a free slot from the free list, place the texture there;
@@ -466,10 +530,16 @@ pub(crate) struct WgpuAtlasTexture {
     raw_view: wgpu::TextureView,
     format: wgpu::TextureFormat,
     live_atlas_keys: u32,
+    /// Set when the page emptied: it takes no new tiles and waits for
+    /// [`WgpuAtlas::reclaim`].
+    retired_at: Option<u64>,
 }
 
 impl WgpuAtlasTexture {
     fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
+        if self.retired_at.is_some() {
+            return None;
+        }
         let allocation = self.allocator.allocate(size.into())?;
 
         let tile = AtlasTile {

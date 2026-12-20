@@ -12,19 +12,67 @@
 //! Pair with [`TestAppContext::with_real_text_system`] so text is shaped and
 //! drawn as real glyph sprites.
 
+use crate::frame_packet::{FramePacket, RendererRequests};
 use crate::platform::cross::{
     atlas::WgpuAtlas,
+    compositor::{CompositorTarget, WindowKey},
+    compositor_thread::ThreadedCompositor,
     render_context::{WgpuContext, WgpuOptions},
     renderer::WgpuRenderer,
 };
 use crate::{AnyWindowHandle, InputEvent, Modifiers, MouseButton, Pixels, Point, TestAppContext};
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
 /// A test window whose frames are rendered by a real GPU renderer.
 pub struct HeadlessWindow {
     handle: AnyWindowHandle,
-    renderer: Rc<RefCell<WgpuRenderer>>,
+    renderer: Output,
     presented: Rc<RefCell<Vec<u8>>>,
+}
+
+/// Where a headless window's frames go: a target on this thread (the inline
+/// driver), or the threaded compositor with `WGPUI_COMPOSITOR_THREAD=1`, so
+/// the whole suite can run through it.
+#[derive(Clone)]
+enum Output {
+    Inline(Rc<RefCell<CompositorTarget>>),
+    Threaded(Arc<ThreadedCompositor>, WindowKey),
+}
+
+const THREADED_WAIT: Duration = Duration::from_secs(30);
+
+impl Output {
+    /// Draw `packet`, read the frame back, return the renderer's feedback.
+    fn present(&self, packet: FramePacket, presented: &RefCell<Vec<u8>>) -> RendererRequests {
+        match self {
+            Output::Inline(target) => {
+                let mut target = target.borrow_mut();
+                target.present(packet);
+                *presented.borrow_mut() = target.renderer().read_back_frame();
+                target.take_requests()
+            }
+            Output::Threaded(compositor, key) => {
+                compositor.post(*key, packet);
+                // Runs after the pass that drew it.
+                *presented.borrow_mut() = compositor
+                    .query(*key, THREADED_WAIT, |target| target.renderer().read_back_frame())
+                    .expect("threaded compositor answers");
+                compositor.take_requests(*key)
+            }
+        }
+    }
+
+    fn with_renderer<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&WgpuRenderer) -> R + Send + 'static,
+    ) -> R {
+        match self {
+            Output::Inline(target) => f(target.borrow().renderer()),
+            Output::Threaded(compositor, key) => compositor
+                .query(*key, THREADED_WAIT, move |target| f(target.renderer()))
+                .expect("threaded compositor answers"),
+        }
+    }
 }
 
 impl HeadlessWindow {
@@ -40,25 +88,24 @@ impl HeadlessWindow {
             })
             .ok()?;
         let atlas = Arc::new(WgpuAtlas::new(context.clone()));
-        let renderer = Rc::new(RefCell::new(WgpuRenderer::new_headless(
-            context,
-            atlas.clone(),
-            width,
-            height,
-        )));
+        let headless = WgpuRenderer::new_headless(context, atlas.clone(), width, height);
+        let renderer = if crate::compositor_thread::enabled() {
+            let compositor = ThreadedCompositor::start(None).ok()?;
+            let key = compositor.new_key();
+            compositor.add(key, headless);
+            Output::Threaded(compositor, key)
+        } else {
+            Output::Inline(Rc::new(RefCell::new(CompositorTarget::new(headless))))
+        };
         let presented = Rc::new(RefCell::new(Vec::new()));
         handle
             .update(cx, |_, window, _| {
                 window.sprite_atlas = atlas;
                 let renderer = renderer.clone();
                 let presented = presented.clone();
-                window.test_frame_sink = Some(Box::new(move |scene, exports| {
-                    let mut renderer = renderer.borrow_mut();
-                    assert_draw_order(scene);
-                    renderer.set_texture_exports(exports);
-                    renderer.draw(scene, Vec::new());
-                    *presented.borrow_mut() = renderer.read_back_frame();
-                    (renderer.take_rerecord_requests(), renderer.take_dead_page_requests())
+                window.test_frame_sink = Some(Box::new(move |packet| {
+                    assert_draw_order(&packet.scene);
+                    renderer.present(packet, &presented)
                 }));
                 window.refresh();
             })
@@ -81,12 +128,12 @@ impl HeadlessWindow {
 
     /// The device and queue the frames are drawn on.
     pub fn gpu(&self) -> (wgpu::Device, wgpu::Queue) {
-        self.renderer.borrow().gpu_device_and_queue()
+        self.renderer.with_renderer(|renderer| renderer.gpu_device_and_queue())
     }
 
     /// Device-pixel size of the frames.
     pub fn size(&self) -> (u32, u32) {
-        self.renderer.borrow().frame_size()
+        self.renderer.with_renderer(|renderer| renderer.frame_size())
     }
 
     /// The last frame presented, as tightly packed RGBA8 rows.
@@ -123,11 +170,11 @@ impl HeadlessWindow {
                 if !window.present_previous_scene_if_display_only(cx) {
                     return true;
                 }
-                let mut renderer = self.renderer.borrow_mut();
-                renderer.draw(&window.rendered_frame.scene, Vec::new());
-                window.test_pending_rerecords.extend(renderer.take_rerecord_requests());
-                window.test_pending_dead_pages.extend(renderer.take_dead_page_requests());
-                *self.presented.borrow_mut() = renderer.read_back_frame();
+                let requests = self
+                    .renderer
+                    .present(window.frame_packet(Vec::new()), &self.presented);
+                window.test_pending_rerecords.extend(requests.layers);
+                window.test_pending_dead_pages.extend(requests.dead_pages);
                 false
             })
             .expect("window update");

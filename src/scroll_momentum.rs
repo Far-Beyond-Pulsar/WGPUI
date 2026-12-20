@@ -42,17 +42,27 @@ const MAX_FLING_SPEED: f32 = 8000.;
 pub(crate) const FLING_STEP: Duration = Duration::from_millis(8);
 
 /// Follows one trackpad gesture and decides whether its lift starts a coast.
-#[derive(Default)]
 pub(crate) struct ScrollMomentum {
     /// Recent pixel deltas of the gesture, with when they arrived.
     samples: VecDeque<(Instant, Point<Pixels>)>,
+    /// [`PLATFORM_SENDS_MOMENTUM`], a field so tests can run either way.
+    pub(crate) platform_sends_momentum: bool,
+}
+
+impl Default for ScrollMomentum {
+    fn default() -> Self {
+        Self {
+            samples: VecDeque::new(),
+            platform_sends_momentum: PLATFORM_SENDS_MOMENTUM,
+        }
+    }
 }
 
 impl ScrollMomentum {
     /// Feed a scroll event from the platform. Returns the coast its lift
     /// starts, if it is a fast enough lift.
     pub(crate) fn observe(&mut self, event: &ScrollWheelEvent, now: Instant) -> Option<Fling> {
-        if PLATFORM_SENDS_MOMENTUM {
+        if self.platform_sends_momentum {
             return None;
         }
         let ScrollDelta::Pixels(delta) = event.delta else {
@@ -197,7 +207,7 @@ impl Fling {
     }
 }
 
-#[cfg(all(test, not(any(target_os = "macos", target_os = "windows"))))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -210,10 +220,18 @@ mod tests {
         }
     }
 
+    /// A tracker for a platform that sends no momentum of its own.
+    fn coasting() -> ScrollMomentum {
+        ScrollMomentum {
+            platform_sends_momentum: false,
+            ..Default::default()
+        }
+    }
+
     /// Feed a gesture of `steps` events `every` apart, each `dy` pixels, then
     /// lift `rest` after the last one.
     fn gesture(dy: f32, steps: u32, every: Duration, rest: Duration) -> Option<Fling> {
-        let mut momentum = ScrollMomentum::default();
+        let mut momentum = coasting();
         let start = Instant::now();
         let mut now = start;
         assert!(
@@ -290,7 +308,7 @@ mod tests {
         // A single event has no speed.
         assert!(gesture(50., 1, Duration::from_millis(10), Duration::ZERO).is_none());
 
-        let mut momentum = ScrollMomentum::default();
+        let mut momentum = coasting();
         let wheel = ScrollWheelEvent {
             delta: ScrollDelta::Lines(point(0., 3.)),
             touch_phase: TouchPhase::Ended,

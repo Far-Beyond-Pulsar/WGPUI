@@ -276,8 +276,8 @@ impl PlatformWindow for TestWindow {
 
     fn on_appearance_changed(&self, _callback: Box<dyn FnMut()>) {}
 
-    fn draw(&self, _scene: &crate::Scene, captures: Vec<crate::platform::FrameCaptureRequest>) {
-        drop(captures);
+    fn submit_frame(&self, packet: crate::frame_packet::FramePacket) {
+        packet.retire();
     }
 
     fn present_framebuffer_only(&self) {

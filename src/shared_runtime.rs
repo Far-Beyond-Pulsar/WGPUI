@@ -368,6 +368,13 @@ pub(crate) fn next_surface_id() -> u64 {
     runtime().counters.surface_ids.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// The smallest id [`next_surface_id`] can return from now on. A finished
+/// scene's generation comes from that sequence, so this is the generation of
+/// the oldest scene not finished yet: the atlas retires a page under it.
+pub(crate) fn upcoming_surface_id() -> u64 {
+    runtime().counters.surface_ids.load(Ordering::Relaxed) + 1
+}
+
 /// The next id of an entity that can never be upgraded (`WeakEntity::new_invalid`),
 /// counting down from `u64::MAX` so it never meets a slotmap id: one sequence for
 /// every copy.
