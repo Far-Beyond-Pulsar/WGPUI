@@ -423,6 +423,9 @@ impl PlatformWindow for CrossWindow {
     }
 
     fn activate(&self) {
+        if super::platform::quiet_windows() {
+            return;
+        }
         self.window().focus_window();
     }
 
@@ -554,6 +557,9 @@ impl PlatformWindow for CrossWindow {
     }
 
     fn zoom(&self) {
+        if super::platform::quiet_windows() {
+            return;
+        }
         self.window().set_maximized(!self.window().is_maximized());
     }
 
@@ -799,6 +805,9 @@ impl PlatformWindow for CrossWindow {
             (position.x.0 * scale) as i32,
             (position.y.0 * scale) as i32,
         );
+        if super::platform::quiet_windows() {
+            return;
+        }
         self.window().set_outer_position(physical);
     }
 
