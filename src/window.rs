@@ -2879,6 +2879,9 @@ impl Window {
         request: native_accesskit::ActionRequest,
         cx: &mut App,
     ) {
+        if request.target_tree != native_accesskit::TreeId::ROOT {
+            return;
+        }
         // A previous request may have removed or rebound the control before presentation.
         // Refresh the dispatch targets just as keyboard input refreshes its dispatch tree.
         if self.invalidator.is_dirty() && !self.invalidator.is_display_only() {
@@ -2888,7 +2891,7 @@ impl Window {
             .rendered_frame
             .accessible_controls
             .iter()
-            .find(|control| control.id == request.target)
+            .find(|control| control.id == request.target_node)
             .cloned();
         if let Some(control) = target {
             control.perform(request.action, self, cx);

@@ -164,6 +164,7 @@ pub(crate) fn control_tree(
     TreeUpdate {
         nodes,
         tree: Some(Tree::new(ROOT)),
+        tree_id: native_accesskit::TreeId::ROOT,
         focus,
     }
 }
@@ -244,7 +245,8 @@ mod action_tests {
                     window.dispatch_accessibility_action(
                         native_accesskit::ActionRequest {
                             action: native_accesskit::Action::Click,
-                            target: id,
+                            target_tree: native_accesskit::TreeId::ROOT,
+                            target_node: id,
                             data: None,
                         },
                         cx,
