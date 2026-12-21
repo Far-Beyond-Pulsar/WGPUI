@@ -18,6 +18,10 @@ struct TripleBuffer {
     textures: [wgpu::Texture; 3],
     views: [wgpu::TextureView; 3],
 
+    // Resizing can finish before the producer has drawn at the new size.
+    // Keep only the last composited view across any number of resizes.
+    previous_display: Option<wgpu::TextureView>,
+
     // Packed state: 2 bits each for rendering/ready/display indices.
     // layout: [display(2-bit) | ready(2-bit) | rendering(2-bit)]
     state: AtomicU8,
@@ -45,6 +49,13 @@ struct TripleBuffer {
 }
 
 impl TripleBuffer {
+    fn display_view(&self) -> &wgpu::TextureView {
+        self.previous_display.as_ref().unwrap_or_else(|| {
+            let (_, _, display) = Self::unpack_state(self.state.load(Ordering::Acquire));
+            &self.views[display as usize]
+        })
+    }
+
     #[inline]
     fn pack_state(rendering: u8, ready: u8, display: u8) -> u8 {
         debug_assert!(rendering < 3 && ready < 3 && display < 3);
@@ -248,7 +259,10 @@ impl SurfaceRegistry {
     }
 
     fn swap_ready_display_locked(&self, _device: &wgpu::Device, id: SurfaceId) -> bool {
-        if let Some(tb) = self.lock_surfaces().get(&id) {
+        if let Some(tb) = self.lock_surfaces().get_mut(&id) {
+            if tb.previous_display.is_some() && tb.frame_generation.load(Ordering::Acquire) == 0 {
+                return false;
+            }
             // Atomic swap: ready ↔ display
             // NOTE: We do NOT call device.poll() here because:
             // 1. The render thread owns the device and is actively using it
@@ -264,6 +278,7 @@ impl SurfaceRegistry {
                     .compare_exchange(current, next, Ordering::AcqRel, Ordering::Acquire)
                 {
                     Ok(_) => {
+                        tb.previous_display = None;
                         // Record consumption here too, not just in
                         // `swap_ready_display_if_new`. Producers use
                         // `has_unconsumed_frame` for backpressure, and if this
@@ -293,10 +308,7 @@ impl SurfaceRegistry {
     /// Get the display buffer's `TextureView` (what the compositor reads from).
     pub fn front_view(&self, id: SurfaceId) -> Option<wgpu::TextureView> {
         let surfaces = self.lock_surfaces();
-        surfaces.get(&id).map(|tb| {
-            let (_, _, display) = TripleBuffer::unpack_state(tb.state.load(Ordering::Acquire));
-            tb.views[display as usize].clone()
-        })
+        surfaces.get(&id).map(|tb| tb.display_view().clone())
     }
 
     /// Atomically retrieve both the rendering view and the corresponding texture
@@ -342,8 +354,12 @@ impl SurfaceRegistry {
             // 4. The skip-if-redraw-pending check above prevents resize during active composition
 
             // Now safe to recreate textures
-            let new_tb = Self::create_triple_buffer(device, width, height, tb.format);
-            let mut new_tb = new_tb;
+            let mut new_tb = Self::create_triple_buffer(device, width, height, tb.format);
+            if tb.previous_display.is_some()
+                || tb.last_composited_generation.load(Ordering::Acquire) != 0
+            {
+                new_tb.previous_display = Some(tb.display_view().clone());
+            }
             new_tb.color_conversion = tb.color_conversion;
             *tb = new_tb;
             return true;
@@ -377,11 +393,11 @@ impl SurfaceRegistry {
     pub(crate) fn front_texture_snapshot(&self, id: SurfaceId) -> Option<SurfaceTextureSnapshot> {
         let surfaces = self.surfaces.lock().ok()?;
         surfaces.get(&id).map(|tb| {
-            let (_, _, display) = TripleBuffer::unpack_state(tb.state.load(Ordering::Acquire));
+            let texture = tb.display_view().texture();
             SurfaceTextureSnapshot {
-                texture: tb.textures[display as usize].clone(),
-                width: tb.width,
-                height: tb.height,
+                texture: texture.clone(),
+                width: texture.width(),
+                height: texture.height(),
                 bytes_per_pixel: super::render_context::texel_size(tb.format) as u32,
             }
         })
@@ -411,7 +427,8 @@ impl SurfaceRegistry {
         }
     }
 
-    /// Sum of every registered surface's three triple-buffered textures
+    /// Size of every registered surface's textures, including a previous display
+    /// retained across resize
     /// (Phase 3 of the profiling epic, issue #59). A poisoned lock (some
     /// other thread already panicked while holding it) is treated as
     /// contributing zero rather than panicking here too.
@@ -423,7 +440,11 @@ impl SurfaceRegistry {
         };
         surfaces
             .values()
-            .flat_map(|triple_buffer| triple_buffer.textures.iter())
+            .flat_map(|tb| {
+                tb.textures
+                    .iter()
+                    .chain(tb.previous_display.iter().map(wgpu::TextureView::texture))
+            })
             .map(super::render_context::texture_memory_bytes)
             .sum()
     }
@@ -453,7 +474,7 @@ impl SurfaceRegistry {
     }
 
     fn swap_ready_display_if_new_locked(&self, id: SurfaceId) -> bool {
-        if let Some(tb) = self.lock_surfaces().get(&id) {
+        if let Some(tb) = self.lock_surfaces().get_mut(&id) {
             let current_gen = tb.frame_generation.load(Ordering::Acquire);
             let last = tb.last_composited_generation.load(Ordering::Acquire);
             if !Self::should_composite_swap(current_gen, last) {
@@ -474,6 +495,7 @@ impl SurfaceRegistry {
                 }
             }
 
+            tb.previous_display = None;
             tb.last_composited_generation
                 .store(current_gen, Ordering::Release);
             return true;
@@ -584,6 +606,7 @@ impl SurfaceRegistry {
         TripleBuffer {
             textures: [tex0, tex1, tex2],
             views: [view0, view1, view2],
+            previous_display: None,
             state: AtomicU8::new(TripleBuffer::pack_state(0, 1, 2)),
             submission_indices: Mutex::new([None, None, None]),
             redraw_pending: std::sync::atomic::AtomicBool::new(false),
@@ -628,6 +651,31 @@ mod flamegraph_tests {
             .into_iter()
             .next()?;
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    }
+
+    #[test]
+    fn resize_displays_the_previous_frame_until_a_new_one_is_composited() {
+        let Some((device, queue)) = create_headless_device() else {
+            eprintln!("skipping resize display test: no wgpu adapter available");
+            return;
+        };
+        let registry = SurfaceRegistry::new();
+        let id = registry.create(&device, 4, 4, wgpu::TextureFormat::Rgba8Unorm);
+        let publish = || registry.swap_rendering_ready(id, queue.submit([]));
+        publish();
+        assert!(registry.swap_ready_display_if_new(id));
+        let original = registry.front_view(id).expect("displayed view");
+
+        assert!(registry.resize(&device, id, 8, 8));
+        assert!(!registry.swap_ready_display(&device, id));
+        assert!(registry.resize(&device, id, 6, 6));
+        assert_eq!(registry.front_view(id).as_ref(), Some(&original));
+        publish();
+        assert_eq!(registry.front_view(id).as_ref(), Some(&original));
+        assert!(registry.swap_ready_display_if_new(id));
+        let replacement = registry.front_view(id).expect("resized view");
+        assert_ne!(replacement, original);
+        assert_eq!(replacement.texture().width(), 6);
     }
 
     /// Regression test for the exact bug class `render_context.rs`'s fixed
