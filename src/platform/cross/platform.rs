@@ -90,6 +90,25 @@ pub(crate) fn quiet_windows() -> bool {
     offscreen_windows() || background_windows()
 }
 
+#[cfg(target_os = "macos")]
+fn configure_live_resize_view(window: &winit::window::Window) {
+    use objc2_app_kit::{NSView, NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(RawWindowHandle::AppKit(handle)) = window.window_handle().map(|handle| handle.as_raw())
+    else {
+        return;
+    };
+    // SAFETY: winit owns this view and provides an AppKit handle only on the main thread.
+    unsafe {
+        let view = handle.ns_view.cast::<NSView>().as_ref();
+        view.setLayerContentsPlacement(NSViewLayerContentsPlacement::TopLeft);
+        view.setLayerContentsRedrawPolicy(
+            NSViewLayerContentsRedrawPolicy::NSViewLayerContentsRedrawDuringViewResize,
+        );
+    }
+}
+
 /// Puts a window at the bottom of the Z order without activating it (Windows only).
 #[cfg(target_os = "windows")]
 fn send_window_to_back(window: &winit::window::Window) {
@@ -798,6 +817,8 @@ impl Platform for CrossPlatform {
             let winit_window = event_loop
                 .create_window(attributes)
                 .expect("Failed to create window");
+            #[cfg(target_os = "macos")]
+            configure_live_resize_view(&winit_window);
             let window_id = winit_window.id();
 
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]

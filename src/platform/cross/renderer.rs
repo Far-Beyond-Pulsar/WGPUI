@@ -3022,6 +3022,39 @@ impl WgpuRenderer {
         true
     }
 
+    #[cfg(target_os = "macos")]
+    fn sync_live_resize_presentation(&self, surface: &wgpu::Surface<'_>) {
+        use objc2_app_kit::NSView;
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        let Some(window) = &self.window else {
+            return;
+        };
+        let Ok(RawWindowHandle::AppKit(handle)) = window.window_handle().map(|handle| handle.as_raw())
+        else {
+            return;
+        };
+        // SAFETY: AppKit window handles are available only on the main thread.
+        // The retained window owns this view throughout the query.
+        let resizing = unsafe { handle.ns_view.cast::<NSView>().as_ref().inLiveResize() };
+        // SAFETY: Only the live layer's presentation policy is changed under its lock.
+        if let Some(metal) = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() } {
+            let layer = metal.render_layer().lock();
+            if layer.presentsWithTransaction() != resizing {
+                // Keep an old drawable at its intended scale while the window grows.
+                let gravity = if resizing {
+                    unsafe { objc2_quartz_core::kCAGravityTopLeft }
+                } else {
+                    unsafe { objc2_quartz_core::kCAGravityResize }
+                };
+                layer.setContentsGravity(gravity);
+                // Commit the drawable with the AppKit geometry change so the
+                // window server cannot display the two at different times.
+                layer.setPresentsWithTransaction(resizing);
+            }
+        }
+    }
+
     fn acquire_surface_texture(&mut self) -> Option<wgpu::SurfaceTexture> {
         if self.surface.is_none() {
             if !self.recreates_lost_surface {
@@ -3047,7 +3080,10 @@ impl WgpuRenderer {
             // Blocks until the presentation engine frees an image: under
             // vsync this is waiting, not work, and needs its own name.
             wgpui_scope!("wgpui: acquire swapchain");
-            self.surface.as_ref()?.get_current_texture()
+            let surface = self.surface.as_ref()?;
+            #[cfg(target_os = "macos")]
+            self.sync_live_resize_presentation(surface);
+            surface.get_current_texture()
         };
         #[cfg(not(target_family = "wasm"))]
         if let Some(error) = pollster::block_on(error_scope.pop()) {
