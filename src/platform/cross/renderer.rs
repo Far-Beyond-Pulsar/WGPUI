@@ -124,16 +124,6 @@ const IMPL_VERTEX_SHADERS: &[&str] = &[
     "poly_sprites",
 ];
 
-/// Shader source for a pipeline that can draw spliced layer-slab content:
-/// the shared transform-uniform prelude ahead of the file's body, with exact
-/// match-once edits threading the per-layer translate through the vertex
-/// stage and undoing it in fragment stages that re-read world-space geometry.
-///
-/// The `.wgsl` files themselves stay byte-pristine: `flamegraph_replay`
-/// renders them against its own bind-group layouts, so every slab-specific
-/// reference must come from this composition step. Each edit asserts exactly
-/// one match — a shader change that drifts past these patterns fails loudly
-/// here instead of silently dropping the translate (or double-applying it).
 /// The size a copy between two window textures can cover: the configured size
 /// cut to what both textures hold. After a resize the swapchain image or the
 /// persistent framebuffer can briefly be a different size from the
@@ -142,12 +132,12 @@ const IMPL_VERTEX_SHADERS: &[&str] = &[
 fn common_copy_extent(
     width: u32,
     height: u32,
-    source: &wgpu::Texture,
-    destination: &wgpu::Texture,
+    source: wgpu::Extent3d,
+    destination: wgpu::Extent3d,
 ) -> wgpu::Extent3d {
     wgpu::Extent3d {
-        width: width.min(source.width()).min(destination.width()),
-        height: height.min(source.height()).min(destination.height()),
+        width: width.min(source.width).min(destination.width),
+        height: height.min(source.height).min(destination.height),
         depth_or_array_layers: 1,
     }
 }
@@ -159,6 +149,16 @@ fn legacy_upload_needed(held: u64, scene: u64) -> bool {
     scene == 0 || held != scene
 }
 
+/// Shader source for a pipeline that can draw spliced layer-slab content:
+/// the shared transform-uniform prelude ahead of the file's body, with exact
+/// match-once edits threading the per-layer translate through the vertex
+/// stage and undoing it in fragment stages that re-read world-space geometry.
+///
+/// The `.wgsl` files themselves stay byte-pristine: `flamegraph_replay`
+/// renders them against its own bind-group layouts, so every slab-specific
+/// reference must come from this composition step. Each edit asserts exactly
+/// one match — a shader change that drifts past these patterns fails loudly
+/// here instead of silently dropping the translate (or double-applying it).
 fn slab_shader_source(name: &str, group: u32, body: &'static str) -> std::borrow::Cow<'static, str> {
     let mut source = include_str!("shaders/slab_transform.wgsl")
         .replace("{SLAB_TRANSFORM_GROUP}", &group.to_string());
@@ -5270,8 +5270,8 @@ impl WgpuRenderer {
             let extent = common_copy_extent(
                 self.surface_configuration.width,
                 self.surface_configuration.height,
-                persistent_framebuffer,
-                &frame_texture,
+                persistent_framebuffer.size(),
+                frame_texture.size(),
             );
             command_encoder.copy_texture_to_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -5815,6 +5815,49 @@ impl Drop for WgpuRenderer {
 #[cfg(test)]
 #[path = "renderer_slab_tests.rs"]
 mod slab_tests;
+
+#[cfg(test)]
+mod common_copy_extent_tests {
+    use super::common_copy_extent;
+
+    fn extent(width: u32, height: u32) -> wgpu::Extent3d {
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        }
+    }
+
+    #[test]
+    fn equal_sizes_copy_everything() {
+        let size = extent(1600, 900);
+        assert_eq!(common_copy_extent(1600, 900, size, size), size);
+    }
+
+    #[test]
+    fn a_smaller_source_bounds_the_copy() {
+        assert_eq!(
+            common_copy_extent(1600, 900, extent(800, 900), extent(1600, 900)),
+            extent(800, 900)
+        );
+    }
+
+    #[test]
+    fn a_smaller_destination_bounds_the_copy() {
+        assert_eq!(
+            common_copy_extent(1600, 765, extent(1600, 765), extent(1600, 760)),
+            extent(1600, 760)
+        );
+    }
+
+    #[test]
+    fn each_side_is_bounded_on_its_own() {
+        assert_eq!(
+            common_copy_extent(1600, 900, extent(1600, 28), extent(160, 900)),
+            extent(160, 28)
+        );
+    }
+}
 
 #[cfg(test)]
 mod legacy_upload_tests {
