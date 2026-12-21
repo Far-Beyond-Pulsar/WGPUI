@@ -28,3 +28,16 @@ jobs:
       run: cargo build --verbose --locked
     - name: Run tests
       run: cargo test --verbose --locked -- --test-threads=1
+
+  desktop-check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@v4
+    - name: Check library
+      run: cargo check --locked --lib
+    - name: Check accessibility action
+      run: cargo test --locked --lib accessibility::action_tests::queued_click_cannot_activate_a_removed_control
