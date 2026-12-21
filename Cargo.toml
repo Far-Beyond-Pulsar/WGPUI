@@ -169,7 +169,7 @@ windows = { version = "0.62", features = [
 # `#[implement]` expands to paths into it.
 windows-core = "0.62"
 
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))'.dependencies]
 accesskit_winit = { version = "0.29.2", default-features = false, features = ["rwh_06"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -179,6 +179,7 @@ objc2-app-kit = { version = "0.2", features = ["NSApplication", "NSImage"] }
 objc2-foundation = { version = "0.2", features = ["NSData", "NSAppleEventDescriptor", "NSAppleEventManager", "NSURL", "NSString"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+accesskit_winit = { version = "0.29.2", default-features = false, features = ["accesskit_unix", "async-io"] }
 x11-dl = "2.21.0"
 
 [dev-dependencies]

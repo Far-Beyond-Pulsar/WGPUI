@@ -722,7 +722,10 @@ impl Platform for CrossPlatform {
                 )
                 .with_decorations(!use_client_decorations)
                 .with_resizable(options.is_resizable)
-                .with_visible(!cfg!(any(target_os = "macos", target_os = "windows")) && options.show)
+                .with_visible(
+                    !cfg!(any(target_os = "macos", target_os = "linux", target_os = "windows"))
+                        && options.show,
+                )
                 .with_position(winit::dpi::LogicalPosition::new(
                     window_origin.x.0 as f64,
                     window_origin.y.0 as f64,
@@ -797,7 +800,7 @@ impl Platform for CrossPlatform {
                 .expect("Failed to create window");
             let window_id = winit_window.id();
 
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             window.0.accessibility.replace(Some(accesskit_winit::Adapter::with_event_loop_proxy(
                 event_loop, &winit_window, self.event_loop_proxy.clone(),
             )));
@@ -811,7 +814,7 @@ impl Platform for CrossPlatform {
                     send_window_to_back(window.window());
                 }
             }
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             if options.show && (!background_windows() || offscreen_windows()) {
                 window.window().set_visible(true);
             }
@@ -1413,7 +1416,7 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                 self.callbacks.pending_open_urls.borrow_mut().extend(urls);
                 self.flush_open_urls();
             }
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             CrossEvent::Accessibility(event) => {
                 if let Some(window) = self.windows.get(&event.window_id) {
                     let callbacks = &window.0.state.callbacks;
@@ -1779,7 +1782,7 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
             return;
         };
 
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         if let Some(adapter) = window.0.accessibility.borrow_mut().as_mut() {
             adapter.process_event(window.window(), &event);
         }
