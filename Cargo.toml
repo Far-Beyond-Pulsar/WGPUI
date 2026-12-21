@@ -169,8 +169,10 @@ windows = { version = "0.62", features = [
 # `#[implement]` expands to paths into it.
 windows-core = "0.62"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 accesskit_winit = { version = "0.29.2", default-features = false, features = ["rwh_06"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 core-video = "0.5.2"
 objc2 = "0.5"
 objc2-app-kit = { version = "0.2", features = ["NSApplication", "NSImage"] }
