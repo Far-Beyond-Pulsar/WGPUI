@@ -114,6 +114,10 @@ pub(crate) fn control_tree(
                 accesskit::Role::RadioGroup => native_accesskit::Role::RadioGroup,
             });
         }
+        // AccessKit does not infer a live region from the log role.
+        if node.role() == native_accesskit::Role::Log {
+            node.set_live(native_accesskit::Live::Polite);
+        }
         if control.metadata.is_read_only() {
             node.set_read_only();
         }
@@ -210,6 +214,30 @@ mod action_tests {
     use crate::{
         AnyWindowHandle, Context, IntoElement, Render, TestAppContext, div, prelude::*, px, size,
     };
+
+    #[test]
+    fn log_announces_its_label_politely() {
+        let mut metadata = accesskit::Node::default();
+        metadata.set_label("Activation count 1");
+        let log = AccessibleControl {
+            id: next_control_id(),
+            role: Role::Log,
+            element: GlobalElementId(vec!["count".into()].into()),
+            metadata,
+            bounds: Bounds::default(),
+            focus: None,
+            listeners: Vec::new(),
+        };
+        let id = log.id;
+        let tree = control_tree(&[log], None, 1.0);
+        let (_, node) = tree
+            .nodes
+            .iter()
+            .find(|(key, _)| *key == id)
+            .expect("log node");
+        assert_eq!(node.label(), Some("Activation count 1"));
+        assert_eq!(node.live(), Some(native_accesskit::Live::Polite));
+    }
 
     struct RemovableControl(usize);
 
