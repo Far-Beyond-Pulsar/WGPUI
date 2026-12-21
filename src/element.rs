@@ -686,6 +686,26 @@ impl<E: Element> Drawable<E> {
                     flamegraph_element_attribution::<E>(global_id.as_ref(), inspector_id.as_ref()),
                 );
 
+                if let Some(role) = self.element.a11y_role()
+                    && let Some(element) = &global_id
+                {
+                    let mut metadata = crate::accesskit::Node::default();
+                    self.element.write_a11y_info(&mut metadata);
+                    let id = window.with_element_state(element, |id, _| {
+                        let id = id.unwrap_or_else(crate::accessibility::next_control_id);
+                        (id, id)
+                    });
+                    window.next_frame.accessible_controls.push(crate::accessibility::AccessibleControl {
+                        id,
+                        element: element.clone(),
+                        role,
+                        metadata,
+                        bounds: bounds.intersect(&window.content_mask().bounds),
+                        focus: None,
+                        listeners: Vec::new(),
+                    });
+                }
+
                 self.element.paint(
                     global_id.as_ref(),
                     inspector_id.as_ref(),

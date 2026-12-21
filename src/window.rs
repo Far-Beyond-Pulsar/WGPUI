@@ -1553,6 +1553,7 @@ pub(crate) struct FrameEffect {
 }
 
 pub(crate) struct Frame {
+    pub(crate) accessible_controls: Vec<crate::accessibility::AccessibleControl>,
     pub(crate) focus: Option<FocusId>,
     pub(crate) window_active: bool,
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
@@ -1606,6 +1607,7 @@ pub(crate) struct PrepaintStateIndex {
 #[derive(Clone, Default)]
 pub(crate) struct PaintIndex {
     scene_index: usize,
+    accessible_controls_index: usize,
     mouse_listeners_index: usize,
     input_handlers_index: usize,
     cursor_styles_index: usize,
@@ -1618,6 +1620,7 @@ pub(crate) struct PaintIndex {
 impl Frame {
     pub(crate) fn new(dispatch_tree: DispatchTree) -> Self {
         Frame {
+            accessible_controls: Vec::new(),
             focus: None,
             window_active: false,
             element_states: FxHashMap::default(),
@@ -1660,6 +1663,7 @@ impl Frame {
     pub(crate) fn clear(&mut self) {
         self.element_states.clear();
         self.accessed_element_states.clear();
+        self.accessible_controls.clear();
         self.mouse_listeners.clear();
         self.dispatch_tree.clear();
         self.scene.clear();
@@ -2377,6 +2381,21 @@ impl Window {
                     .log_err();
             }
         }));
+        platform_window.on_accessibility_request({
+            let mut cx = cx.to_async();
+            Box::new(move |request| {
+                handle
+                    .update(&mut cx, |_, window, cx| match request {
+                        crate::accessibility::AccessibilityRequest::InitialTree => {
+                            window.publish_accessibility()
+                        }
+                        crate::accessibility::AccessibilityRequest::Action(request) => {
+                            window.dispatch_accessibility_action(request, cx);
+                        }
+                    })
+                    .log_err();
+            })
+        });
         platform_window.on_input({
             let mut cx = cx.to_async();
             Box::new(move |event| {
@@ -2853,6 +2872,40 @@ impl Window {
         const REPLAY_INVALIDATING: Invalidation = Invalidation::LAYOUT.union(Invalidation::HIT);
         !self.nested_view_cache_suppressed
             && !self.window_invalidation.intersects(REPLAY_INVALIDATING)
+    }
+
+    pub(crate) fn dispatch_accessibility_action(
+        &mut self,
+        request: native_accesskit::ActionRequest,
+        cx: &mut App,
+    ) {
+        if request.target_tree != native_accesskit::TreeId::ROOT {
+            return;
+        }
+        // A previous request may have removed or rebound the control before presentation.
+        // Refresh the dispatch targets just as keyboard input refreshes its dispatch tree.
+        if self.invalidator.is_dirty() && !self.invalidator.is_display_only() {
+            self.draw(cx).clear();
+        }
+        let target = self
+            .rendered_frame
+            .accessible_controls
+            .iter()
+            .find(|control| control.id == request.target_node)
+            .cloned();
+        if let Some(control) = target {
+            control.perform(request.action, self, cx);
+        }
+    }
+
+    fn publish_accessibility(&self) {
+        self.platform_window.update_accessibility(&mut || {
+            crate::accessibility::control_tree(
+                &self.rendered_frame.accessible_controls,
+                self.focus,
+                self.scale_factor(),
+            )
+        });
     }
 
     /// Close this window.
@@ -3761,6 +3814,7 @@ impl Window {
             self.test_pending_rerecords.extend(requests.layers);
             self.test_pending_dead_pages.extend(requests.dead_pages);
         }
+        self.publish_accessibility();
         self.next_frame.clear();
         self.move_pointer_if_hover_moved(cx);
         // Debug bounds are recorded when an element paints, and a cached view
@@ -4459,7 +4513,7 @@ impl Window {
         // side), which left `reuse_paint` free to slice out of bounds on
         // exactly the fields nobody had thought about. If a field is added to
         // `PrepaintStateIndex` or `PaintIndex`, add it here.
-        let checks: [(&'static str, usize, usize, usize); 16] = [
+        let checks: [(&'static str, usize, usize, usize); 17] = [
             // (name, start, end, length of the array it indexes)
             (
                 "prepaint hitboxes",
@@ -4515,6 +4569,7 @@ impl Window {
                 paint.end.scene_index,
                 frame.scene.len(),
             ),
+            ("paint accessible controls", paint.start.accessible_controls_index, paint.end.accessible_controls_index, frame.accessible_controls.len()),
             (
                 "paint mouse_listeners",
                 paint.start.mouse_listeners_index,
@@ -4698,6 +4753,7 @@ impl Window {
     pub(crate) fn paint_index(&self) -> PaintIndex {
         PaintIndex {
             scene_index: self.next_frame.scene.len(),
+            accessible_controls_index: self.next_frame.accessible_controls.len(),
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
             cursor_styles_index: self.next_frame.cursor_styles.len(),
@@ -4753,6 +4809,10 @@ impl Window {
                 [range.start.input_handlers_index..range.end.input_handlers_index]
                 .iter_mut()
                 .map(|handler| handler.take()),
+        );
+        self.next_frame.accessible_controls.extend_from_slice(
+            &self.rendered_frame.accessible_controls
+                [range.start.accessible_controls_index..range.end.accessible_controls_index],
         );
         self.next_frame.mouse_listeners.extend(
             self.rendered_frame.mouse_listeners
@@ -17828,4 +17888,3 @@ mod headless_layer_flicker {
         }
     }
 }
-

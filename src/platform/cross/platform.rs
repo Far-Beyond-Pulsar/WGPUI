@@ -722,7 +722,10 @@ impl Platform for CrossPlatform {
                 )
                 .with_decorations(!use_client_decorations)
                 .with_resizable(options.is_resizable)
-                .with_visible(options.show)
+                .with_visible(
+                    !cfg!(any(target_os = "macos", target_os = "linux", target_os = "windows"))
+                        && options.show,
+                )
                 .with_position(winit::dpi::LogicalPosition::new(
                     window_origin.x.0 as f64,
                     window_origin.y.0 as f64,
@@ -797,6 +800,10 @@ impl Platform for CrossPlatform {
                 .expect("Failed to create window");
             let window_id = winit_window.id();
 
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            window.0.accessibility.replace(Some(accesskit_winit::Adapter::with_event_loop_proxy(
+                event_loop, &winit_window, self.event_loop_proxy.clone(),
+            )));
             window.initialize(winit_window);
             app_state.windows.insert(window_id, window.clone());
             app_state.window_handles.insert(window_id, handle);
@@ -806,6 +813,10 @@ impl Platform for CrossPlatform {
                     window.window().set_visible(true);
                     send_window_to_back(window.window());
                 }
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            if options.show && (!background_windows() || offscreen_windows()) {
+                window.window().set_visible(true);
             }
             if options.focus && !quiet_windows() {
                 window.window().focus_window();
@@ -1405,6 +1416,27 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                 self.callbacks.pending_open_urls.borrow_mut().extend(urls);
                 self.flush_open_urls();
             }
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            CrossEvent::Accessibility(event) => {
+                if let Some(window) = self.windows.get(&event.window_id) {
+                    let callbacks = &window.0.state.callbacks;
+                    use crate::accessibility::AccessibilityRequest;
+                    let request = match event.window_event {
+                        accesskit_winit::WindowEvent::InitialTreeRequested => {
+                            Some(AccessibilityRequest::InitialTree)
+                        }
+                        accesskit_winit::WindowEvent::ActionRequested(request) => {
+                            Some(AccessibilityRequest::Action(request))
+                        }
+                        accesskit_winit::WindowEvent::AccessibilityDeactivated => None,
+                    };
+                    if let Some(request) = request {
+                        callbacks.invoke_mut(&callbacks.on_accessibility_request, |callback| {
+                            callback(request)
+                        });
+                    }
+                }
+            }
             CrossEvent::WakeUp => {
                 #[cfg(target_family = "wasm")]
                 web_sys::console::log_1(&"WGPUI: WakeUp received".into());
@@ -1755,6 +1787,11 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
         let Some(window) = self.windows.get(&window_id) else {
             return;
         };
+
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if let Some(adapter) = window.0.accessibility.borrow_mut().as_mut() {
+            adapter.process_event(window.window(), &event);
+        }
 
         match event {
             winit::event::WindowEvent::HoveredFile(path) => {

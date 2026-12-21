@@ -299,6 +299,7 @@ impl Window {
         // Put the re-render's listeners where the walk will replay them from.
         let mut patched = false;
         if !resized && same_hitboxes {
+            let controls = recorded_paint.start.accessible_controls_index..recorded_paint.end.accessible_controls_index;
             let listeners = recorded_paint.start.mouse_listeners_index
                 ..recorded_paint.end.mouse_listeners_index;
             let cursors =
@@ -309,7 +310,9 @@ impl Window {
                 recorded_prepaint.start.tooltips_index..recorded_prepaint.end.tooltips_index;
             let scratch_nodes = scratch.dispatch_tree.len();
             let rendered = &mut self.rendered_frame;
-            if listeners.len() == scratch.mouse_listeners.len()
+            if controls.len() == scratch.accessible_controls.len()
+                && controls.end <= rendered.accessible_controls.len()
+                && listeners.len() == scratch.mouse_listeners.len()
                 && listeners.end <= rendered.mouse_listeners.len()
                 && cursors.len() == scratch.cursor_styles.len()
                 && cursors.end <= rendered.cursor_styles.len()
@@ -324,6 +327,7 @@ impl Window {
                     0..scratch_nodes,
                 )
             {
+                rendered.accessible_controls[controls].clone_from_slice(&scratch.accessible_controls);
                 for (slot, listener) in rendered.mouse_listeners[listeners]
                     .iter_mut()
                     .zip(scratch.mouse_listeners.drain(..))
