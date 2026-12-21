@@ -2,7 +2,6 @@ use gpui::{prelude::*, *};
 
 struct Buttons {
     activations: usize,
-    show_command: bool,
     command_focus: FocusHandle,
     status_focus: FocusHandle,
 }
@@ -10,28 +9,16 @@ struct Buttons {
 impl Render for Buttons {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = format!("Activation count {}", self.activations);
-        let button = if self.show_command {
-            div()
-                .id("command")
-                .role(Role::Button)
-                .aria_label("Run command")
-                .child("Run command")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.activations += 1;
-                    this.show_command = false;
-                    cx.notify();
-                }))
-        } else {
-            div()
-                .id("restore")
-                .role(Role::Button)
-                .aria_label("Restore command")
-                .child("Restore command")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.show_command = true;
-                    cx.notify();
-                }))
-        };
+        // Keep the button in place so focus changes do not interrupt the polite announcement.
+        let button = div()
+            .id("command")
+            .role(Role::Button)
+            .aria_label("Run command")
+            .child("Run command")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.activations += 1;
+                cx.notify();
+            }));
         div()
             .flex()
             .flex_col()
@@ -59,7 +46,6 @@ fn main() {
                 status_focus.focus(window, cx);
                 Buttons {
                     activations: 0,
-                    show_command: true,
                     command_focus: cx.focus_handle(),
                     status_focus,
                 }
