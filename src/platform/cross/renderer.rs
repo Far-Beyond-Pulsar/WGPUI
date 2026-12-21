@@ -16,6 +16,7 @@ use crate::{
         slab_gpu::{self, GpuLayerTransform, SlabGpuBuffers, SlabRegistry, SyncPlan},
         surface_registry::SurfaceId,
     },
+    time_ext::{Duration, Instant},
 };
 
 const fn map_attributes<const N: usize>(
@@ -2293,6 +2294,69 @@ pub(crate) struct AcquiredFrame {
     frame_texture: wgpu::Texture,
 }
 
+/// Least time between two tries to configure a swapchain after one failed. A
+/// try waits for the GPU with every other submitter shut out, so trying again
+/// at once would stall them all.
+const CONFIGURE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long a failing configuration is retried before the window is left
+/// without a swapchain until something asks for one again (a resize). Longer
+/// than the GPU work known to get in the way (a screenshot of a large scene
+/// submits for over ten seconds).
+const CONFIGURE_RETRY_LIMIT: Duration = Duration::from_secs(30);
+
+/// Whether an image may be acquired from the surface.
+///
+/// Only while its newest configuration took effect. wgpu keeps a rejected
+/// configuration as the surface's own while the swapchain keeps the one
+/// before: the next image then claims the new size and has the old one, so no
+/// size check here can stop a copy past its bounds. On a surface that was
+/// never configured, acquiring panics.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SwapchainState {
+    /// Not tried yet with the current configuration.
+    Unconfigured,
+    Configured,
+    /// The last `attempts` tries failed; there will be another.
+    Failing {
+        since: Instant,
+        last_attempt: Instant,
+        attempts: u32,
+    },
+    /// Failed for [`CONFIGURE_RETRY_LIMIT`], or the device is lost.
+    Abandoned,
+}
+
+impl SwapchainState {
+    fn after_failure(self, now: Instant) -> Self {
+        let (since, attempts) = match self {
+            Self::Failing {
+                since, attempts, ..
+            } => (since, attempts + 1),
+            _ => (now, 1),
+        };
+        if now.saturating_duration_since(since) >= CONFIGURE_RETRY_LIMIT {
+            Self::Abandoned
+        } else {
+            Self::Failing {
+                since,
+                last_attempt: now,
+                attempts,
+            }
+        }
+    }
+
+    fn configure_due(self, now: Instant) -> bool {
+        match self {
+            Self::Unconfigured => true,
+            Self::Failing { last_attempt, .. } => {
+                now.saturating_duration_since(last_attempt) >= CONFIGURE_RETRY_INTERVAL
+            }
+            Self::Configured | Self::Abandoned => false,
+        }
+    }
+}
+
 /// Maximum nesting depth supported for CSS-style content `filter` groups
 /// (`with_filter_layer`). Groups nested deeper than this are painted inline,
 /// unisolated and unblurred, rather than allocating unbounded offscreen textures.
@@ -2351,6 +2415,7 @@ fn create_filter_group_textures(
 pub struct WgpuRenderer {
     context: Arc<WgpuContext>,
     surface: Option<wgpu::Surface<'static>>,
+    swapchain: SwapchainState,
     window: Option<Arc<winit::window::Window>>,
     /// See [`Self::set_recreates_lost_surface`].
     recreates_lost_surface: bool,
@@ -2535,7 +2600,9 @@ impl WgpuRenderer {
         Ok(renderer)
     }
 
-    /// A renderer for `window` with its swapchain configured, ready to draw.
+    /// A renderer for `window` with its swapchain configured. If that fails
+    /// (the GPU did not come idle) the first frames are skipped until a
+    /// retry succeeds.
     pub fn new(
         context: Arc<WgpuContext>,
         window: Arc<winit::window::Window>,
@@ -2544,12 +2611,9 @@ impl WgpuRenderer {
         height: u32,
         path_sample_count: u32,
     ) -> anyhow::Result<Self> {
-        let renderer =
+        let mut renderer =
             Self::new_unconfigured(context, window, atlas, width, height, path_sample_count)?;
-        anyhow::ensure!(
-            renderer.reconfigure_surface(),
-            "Failed to configure window surface"
-        );
+        renderer.reconfigure_surface();
         Ok(renderer)
     }
 
@@ -2557,7 +2621,7 @@ impl WgpuRenderer {
     /// threaded compositor does this on its own thread, so the UI thread
     /// never takes the submit gate's write side (a present on the compositor
     /// may be waiting for the UI thread's message loop).
-    pub(crate) fn configure_surface(&self) -> bool {
+    pub(crate) fn configure_surface(&mut self) -> bool {
         self.reconfigure_surface()
     }
 
@@ -2938,6 +3002,7 @@ impl WgpuRenderer {
         Self {
             context: context.clone(),
             surface,
+            swapchain: SwapchainState::Unconfigured,
             window: None,
             recreates_lost_surface: true,
             needs_full_redraw: true,
@@ -3001,25 +3066,69 @@ impl WgpuRenderer {
     /// resize from racing them -- see `WgpuContext::gpu_submit_lock`'s doc
     /// comment for the full mechanism.
     ///
-    /// All `Surface::configure` calls in this renderer must go through here.
-    fn reconfigure_surface(&self) -> bool {
+    /// It can still fail: a submitter that does not take the lock (a
+    /// screenshot) gets in between. [`Self::acquire_surface_texture`] then
+    /// skips frames and tries again, within bounds that start anew here.
+    ///
+    /// All `Surface::configure` calls in this renderer must go through
+    /// [`Self::try_configure_surface`].
+    fn reconfigure_surface(&mut self) -> bool {
+        self.swapchain = SwapchainState::Unconfigured;
+        self.try_configure_surface()
+    }
+
+    /// One try at configuring the swapchain, keeping count of failed ones.
+    fn try_configure_surface(&mut self) -> bool {
         wgpui_scope!("wgpui: reconfigure_surface");
         let Some(surface) = self.surface.as_ref() else {
             return self.headless_target.is_some();
         };
-        let _exclusive = self.context.gpu_submit_lock.write();
-        #[cfg(not(target_family = "wasm"))]
-        let error_scope = self
-            .context
-            .device
-            .push_error_scope(wgpu::ErrorFilter::Validation);
-        surface.configure(&self.context.device, &self.surface_configuration);
-        #[cfg(not(target_family = "wasm"))]
-        if let Some(error) = pollster::block_on(error_scope.pop()) {
-            log::error!("Failed to configure window surface: {error}");
+        let error: Option<wgpu::Error> = {
+            let _exclusive = self.context.gpu_submit_lock.write();
+            #[cfg(not(target_family = "wasm"))]
+            let error_scope = self
+                .context
+                .device
+                .push_error_scope(wgpu::ErrorFilter::Validation);
+            surface.configure(&self.context.device, &self.surface_configuration);
+            #[cfg(not(target_family = "wasm"))]
+            {
+                pollster::block_on(error_scope.pop())
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                None
+            }
+        };
+        // Error scopes do not see a device loss. Trying again cannot help
+        // then: the platform replaces the device and this renderer.
+        if self.context.is_lost() {
+            log::error!("Window surface not configured: the GPU device is lost");
+            self.swapchain = SwapchainState::Abandoned;
             return false;
         }
-        true
+        let Some(error) = error else {
+            if let SwapchainState::Failing { attempts, .. } = self.swapchain {
+                log::info!("Window surface configured after {attempts} failed attempt(s)");
+            }
+            self.swapchain = SwapchainState::Configured;
+            return true;
+        };
+        self.swapchain = self.swapchain.after_failure(Instant::now());
+        match self.swapchain {
+            SwapchainState::Failing { attempts: 1, .. } => log::warn!(
+                "Failed to configure window surface, retrying for up to \
+                 {CONFIGURE_RETRY_LIMIT:?}: {error}"
+            ),
+            SwapchainState::Failing { attempts, .. } => {
+                log::debug!("Failed to configure window surface (attempt {attempts}): {error}")
+            }
+            _ => log::error!(
+                "Failed to configure window surface for {CONFIGURE_RETRY_LIMIT:?}; \
+                 the window shows nothing new until it is resized: {error}"
+            ),
+        }
+        false
     }
 
     #[cfg(target_os = "macos")]
@@ -3070,6 +3179,11 @@ impl WgpuRenderer {
             if !self.reconfigure_surface() {
                 return None;
             }
+        }
+        if self.swapchain != SwapchainState::Configured
+            && !(self.swapchain.configure_due(Instant::now()) && self.try_configure_surface())
+        {
+            return None;
         }
         #[cfg(not(target_family = "wasm"))]
         let error_scope = self
@@ -5264,9 +5378,10 @@ impl WgpuRenderer {
 
         // Blit persistent framebuffer to swapchain
         if let Some(ref persistent_framebuffer) = self.persistent_framebuffer {
-            // The acquired image can still have the size from before a resize
-            // while the configuration already has the new one: copy only what
-            // both textures hold, or the copy fails validation.
+            // Copy only what both textures hold, or the copy fails validation.
+            // The image's size is the one last asked for, which is its real
+            // size only because no image is acquired after a failed
+            // configuration (`SwapchainState`).
             let extent = common_copy_extent(
                 self.surface_configuration.width,
                 self.surface_configuration.height,
@@ -5815,6 +5930,56 @@ impl Drop for WgpuRenderer {
 #[cfg(test)]
 #[path = "renderer_slab_tests.rs"]
 mod slab_tests;
+
+#[cfg(test)]
+mod swapchain_state_tests {
+    use super::{CONFIGURE_RETRY_INTERVAL, CONFIGURE_RETRY_LIMIT, SwapchainState};
+    use crate::time_ext::Instant;
+
+    #[test]
+    fn a_failed_configuration_is_retried_after_an_interval() {
+        let now = Instant::now();
+        assert!(SwapchainState::Unconfigured.configure_due(now));
+        let failing = SwapchainState::Unconfigured.after_failure(now);
+        assert!(matches!(
+            failing,
+            SwapchainState::Failing { attempts: 1, .. }
+        ));
+        assert!(!failing.configure_due(now));
+        assert!(failing.configure_due(now + CONFIGURE_RETRY_INTERVAL));
+    }
+
+    #[test]
+    fn retries_end_at_the_limit() {
+        let start = Instant::now();
+        let mut now = start;
+        let mut state = SwapchainState::Unconfigured.after_failure(now);
+        let mut retries = 0;
+        while state != SwapchainState::Abandoned {
+            now += CONFIGURE_RETRY_INTERVAL;
+            assert!(state.configure_due(now));
+            state = state.after_failure(now);
+            retries += 1;
+            assert!(retries <= 1000, "the retries never end");
+        }
+        assert_eq!(now - start, CONFIGURE_RETRY_LIMIT);
+        assert!(!state.configure_due(now + CONFIGURE_RETRY_LIMIT));
+    }
+
+    #[test]
+    fn a_configured_swapchain_is_left_alone() {
+        assert!(!SwapchainState::Configured.configure_due(Instant::now()));
+    }
+
+    #[test]
+    fn a_failure_after_success_gets_the_whole_limit_again() {
+        let now = Instant::now();
+        assert!(matches!(
+            SwapchainState::Configured.after_failure(now),
+            SwapchainState::Failing { since, attempts: 1, .. } if since == now
+        ));
+    }
+}
 
 #[cfg(test)]
 mod common_copy_extent_tests {

@@ -562,9 +562,9 @@ impl Worker {
         }
         renderer.set_recreates_lost_surface(false);
         if !renderer.configure_surface() {
-            // Acquire reconfigures on `Outdated` and the size path does too;
-            // a renderer that never configures shows nothing, as inline.
-            log::error!("UI compositor: window {key}: swapchain configuration failed");
+            // Acquire tries again for a bounded time and gives no image until
+            // then, as inline.
+            log::warn!("UI compositor: window {key}: no swapchain yet");
         }
         self.targets.insert(
             key,
