@@ -3064,6 +3064,13 @@ impl Interactivity {
 
                 self.paint_hover_group_handler(window, cx);
 
+                // Element paint registers the control before its final style is resolved.
+                if style.visibility == Visibility::Hidden || style.display == Display::None {
+                    window
+                        .next_frame
+                        .accessible_controls
+                        .pop_if(|control| Some(&control.element) == global_id);
+                }
                 if style.visibility == Visibility::Hidden {
                     return ((), element_state);
                 }

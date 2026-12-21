@@ -1420,14 +1420,20 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
             CrossEvent::Accessibility(event) => {
                 if let Some(window) = self.windows.get(&event.window_id) {
                     let callbacks = &window.0.state.callbacks;
-                    match event.window_event {
+                    use crate::accessibility::AccessibilityRequest;
+                    let request = match event.window_event {
                         accesskit_winit::WindowEvent::InitialTreeRequested => {
-                            callbacks.invoke_mut(&callbacks.on_accessibility_request, |cb| cb(crate::accessibility::AccessibilityRequest::InitialTree));
+                            Some(AccessibilityRequest::InitialTree)
                         }
                         accesskit_winit::WindowEvent::ActionRequested(request) => {
-                            callbacks.invoke_mut(&callbacks.on_accessibility_request, |cb| cb(crate::accessibility::AccessibilityRequest::Action(request)));
+                            Some(AccessibilityRequest::Action(request))
                         }
-                        accesskit_winit::WindowEvent::AccessibilityDeactivated => {}
+                        accesskit_winit::WindowEvent::AccessibilityDeactivated => None,
+                    };
+                    if let Some(request) = request {
+                        callbacks.invoke_mut(&callbacks.on_accessibility_request, |callback| {
+                            callback(request)
+                        });
                     }
                 }
             }

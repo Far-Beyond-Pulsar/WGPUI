@@ -239,6 +239,38 @@ mod action_tests {
         assert_eq!(node.live(), Some(native_accesskit::Live::Polite));
     }
 
+    struct HiddenControls;
+
+    impl Render for HiddenControls {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mut invisible = div().id("invisible").role(Role::Button);
+            invisible.style().visibility = Some(crate::Visibility::Hidden);
+            div()
+                .child(div().id("visible").role(Role::Button).aria_label("Visible"))
+                .child(invisible)
+                .child(div().id("hidden").role(Role::Button).hidden())
+        }
+    }
+
+    #[gpui::test]
+    fn only_visible_controls_are_exposed(cx: &mut TestAppContext) {
+        let handle = cx.open_window(size(px(100.), px(100.)), |_, _| HiddenControls);
+        cx.run_until_parked();
+        handle
+            .update(cx, |_, window, _| {
+                let controls = &window.rendered_frame.accessible_controls;
+                let tree = control_tree(controls, None, 1.0);
+                let buttons: Vec<_> = tree
+                    .nodes
+                    .iter()
+                    .filter(|(_, node)| node.role() == native_accesskit::Role::Button)
+                    .map(|(_, node)| node.label())
+                    .collect();
+                assert_eq!(buttons, [Some("Visible")]);
+            })
+            .expect("test window");
+    }
+
     struct RemovableControl(usize);
 
     impl Render for RemovableControl {
