@@ -561,11 +561,9 @@ impl Worker {
             self.release(old);
         }
         renderer.set_recreates_lost_surface(false);
-        if !renderer.configure_surface() {
-            // Acquire reconfigures on `Outdated` and the size path does too;
-            // a renderer that never configures shows nothing, as inline.
-            log::error!("UI compositor: window {key}: swapchain configuration failed");
-        }
+        // A failure (a busy GPU) is logged by the renderer, which tries again
+        // when it next acquires, as inline.
+        renderer.configure_surface();
         self.targets.insert(
             key,
             Target {
