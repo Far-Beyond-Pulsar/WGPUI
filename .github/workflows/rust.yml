@@ -78,3 +78,10 @@ jobs:
     - uses: actions/checkout@v4
     - name: Check
       run: cargo check --lib --locked ${{ matrix.arguments }}
+    - name: Run tests
+      # Windows brings a Direct3D driver that draws on the CPU, and it is where
+      # the threaded compositor runs.
+      if: matrix.os == 'windows-latest'
+      env:
+        CARGO_PROFILE_DEV_OPT_LEVEL: 1
+      run: cargo test --lib --locked --features inspector,flamegraph,test-support -- --test-threads=1
