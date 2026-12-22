@@ -1953,7 +1953,6 @@ pub struct Window {
     active: Rc<Cell<bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
-    pub(crate) last_input_timestamp: Rc<Cell<Instant>>,
     /// Follows trackpad gestures for momentum scrolling (#42).
     scroll_gesture: ScrollGesture,
     scroll_momentum: crate::scroll_momentum::ScrollMomentum,
@@ -1990,9 +1989,8 @@ pub struct Window {
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
     /// The flamegraph frame index opened by the most recent `draw()` call, if
-    /// a capture is active. Read (and cleared) by `present`/
-    /// `present_framebuffer_only`, both of which are `&self` methods, hence
-    /// the `Cell` rather than a plain field.
+    /// a capture is active. Read (and cleared) by `present`,
+    /// a `&self` method, hence the `Cell` rather than a plain field.
     #[cfg(feature = "flamegraph")]
     flamegraph_open_frame: Cell<Option<u64>>,
 }
@@ -2153,7 +2151,7 @@ impl Window {
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
-        let last_input_timestamp = Rc::new(Cell::new(Instant::now()));
+        let resizing_window = Rc::new(Cell::new(false));
 
         platform_window
             .request_decorations(window_decorations.unwrap_or(WindowDecorations::Server));
@@ -2178,10 +2176,8 @@ impl Window {
         platform_window.on_request_frame(Box::new({
             let mut cx = cx.to_async();
             let invalidator = invalidator.clone();
-            let active = active.clone();
             let needs_present = needs_present.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
-            let last_input_timestamp = last_input_timestamp.clone();
             move |request_frame_options| {
                 wgpui_scope!("wgpui: on_request_frame");
                 let next_frame_callbacks = next_frame_callbacks.take();
@@ -2216,17 +2212,6 @@ impl Window {
                     })
                     .log_err();
 
-                // Keep presenting the current scene for 1 extra second since the
-                // last input to prevent the display from underclocking the refresh rate.
-                // `draw` sets this and only `present` clears it, so `true` here
-                // means a scene was built (e.g. by the forced draw in
-                // `dispatch_key_event`) that has not been rendered yet.
-                let scene_unpresented = needs_present.get();
-                let needs_present = request_frame_options.require_presentation
-                    || needs_present.get()
-                    || (active.get()
-                        && last_input_timestamp.get().elapsed() < Duration::from_secs(1));
-
                 if (invalidator.is_dirty() || request_frame_options.force_render)
                     && !request_frame_options.frame_credit
                 {
@@ -2235,8 +2220,6 @@ impl Window {
                     // stays dirty and the compositor wakes it on taking it.
                     crate::render_stats::count("window: draw deferred (compositor has the last frame)");
                 } else if invalidator.is_dirty() || request_frame_options.force_render {
-                    #[cfg(feature = "flamegraph")]
-                    crate::record_frame_pacing(true);
                     crate::ui_frame_signal::mark_ui_frame_begin();
                     crate::render_stats::count("window: full draw");
                     if request_frame_options.force_render {
@@ -2252,8 +2235,12 @@ impl Window {
                                 if !request_frame_options.force_render
                                     && window.present_previous_scene_if_display_only(cx)
                                 {
+                                    #[cfg(feature = "flamegraph")]
+                                    crate::record_frame_pacing(false);
                                     return;
                                 }
+                                #[cfg(feature = "flamegraph")]
+                                crate::record_frame_pacing(true);
                                 if request_frame_options.force_render {
                                     // Bypass cached view reuse so we don't replay stale
                                     // atlas tile references after a GPU device recovery.
@@ -2268,27 +2255,18 @@ impl Window {
                             })
                             .log_err();
                     })
-                } else if needs_present {
+                } else if needs_present.get() {
+                    // A scene was drawn (e.g. by the forced draw in
+                    // `dispatch_key_event`) and never presented, and drawing it
+                    // cleared the dirty flag. Left alone, it and any external
+                    // surface it promotes would wait for the next invalidation,
+                    // which stalled the Helio viewport's render thread.
                     #[cfg(feature = "flamegraph")]
                     crate::record_frame_pacing(false);
                     crate::render_stats::count("window: present only (no draw)");
-                    // Fast path: framebuffer already updated by surface blit, just present it
                     wgpui_scope!("wgpui: present-only frame (no draw)");
                     handle
-                        .update(&mut cx, |_, window, _| {
-                            if scene_unpresented {
-                                // The framebuffer is stale: a scene was drawn but
-                                // never presented, and that clears the dirty flag
-                                // this branch is chosen by. Blitting the old
-                                // framebuffer would drop the new scene and leave
-                                // any external surface (the Helio viewport) unpromoted
-                                // until something else dirtied the window, which
-                                // stalled the render thread on its consumer timeout.
-                                window.present();
-                            } else {
-                                window.present_framebuffer_only();
-                            }
-                        })
+                        .update(&mut cx, |_, window, _| window.present())
                         .log_err();
                 } else {
                     // A redraw request that found nothing dirty and needed no
@@ -2310,6 +2288,19 @@ impl Window {
                 // "full draw" / "present only" counters above are meaningful
                 // relative to it.
                 crate::render_stats::tick_frame();
+            }
+        }));
+        platform_window.on_frame_wanted(Box::new({
+            let invalidator = invalidator.clone();
+            let needs_present = needs_present.clone();
+            let next_frame_callbacks = next_frame_callbacks.clone();
+            let resizing_window = resizing_window.clone();
+            move || {
+                invalidator.is_dirty()
+                    || needs_present.get()
+                    || !next_frame_callbacks.borrow().is_empty()
+                    // `complete_frame` is what notices that a resize ended.
+                    || resizing_window.get()
             }
         }));
         platform_window.on_resize(Box::new({
@@ -2543,12 +2534,11 @@ impl Window {
             hovered,
             needs_present,
             presented: PresentedFrames::default(),
-            last_input_timestamp,
             scroll_gesture: ScrollGesture::default(),
             scroll_momentum: Default::default(),
             scroll_fling: None,
             dispatching_scroll_step: false,
-            resizing_window: Rc::new(Cell::new(false)),
+            resizing_window,
             last_input_modality: InputModality::Mouse,
             window_invalidation: Invalidation::empty(),
             nested_view_cache_suppressed: false,
@@ -4092,23 +4082,6 @@ impl Window {
             &self.rendered_frame.texture_exports,
             captures,
         )
-    }
-
-    /// The keep-alive present after input when nothing was drawn: a no-op
-    /// for the cross platform (deleted in step 6 of the compositor plan).
-    fn present_framebuffer_only(&self) {
-        wgpui_scope!("wgpui: present_framebuffer_only");
-        #[cfg(feature = "flamegraph")]
-        let _present_span = crate::enter_span(
-            crate::SpanName::Static("Window::present_framebuffer_only"),
-            crate::SpanCategory::WindowFrame,
-            None,
-        );
-
-        self.platform_window.present_framebuffer_only();
-        self.needs_present.set(false);
-        self.presented.tick();
-        profiling::finish_frame!();
     }
 
     /// The handle this window counts its presented frames in. Take it once;
@@ -7931,7 +7904,6 @@ impl Window {
         wgpui_scope!("wgpui: dispatch_event");
         #[cfg(feature = "flamegraph")]
         crate::record_input_event_dispatched();
-        self.last_input_timestamp.set(Instant::now());
 
         // Track whether this input was keyboard-based for focus-visible styling
         self.last_input_modality = match &event {
@@ -16583,6 +16555,42 @@ mod display_only_frame_tests {
             self.renders.set(self.renders.get() + 1);
             crate::Empty
         }
+    }
+
+    /// The event loop sleeps when a window says it wants no frame, so a window
+    /// must say so exactly when one would do nothing.
+    #[gpui::test]
+    fn a_window_wants_a_frame_only_while_something_is_pending(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(800.), px(600.)), move |_, _| CountingView {
+            renders: Default::default(),
+        });
+        let window: crate::AnyWindowHandle = window.into();
+        let test_window = cx.test_window(window);
+        // One update: ending it draws a dirty test window.
+        window
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear();
+                window.present();
+                assert!(!test_window.frame_wanted(), "drawn and presented: idle");
+
+                window.refresh();
+                assert!(test_window.frame_wanted(), "dirty");
+                window.draw(cx).clear();
+                assert!(test_window.frame_wanted(), "drawn but not presented");
+                window.present();
+                assert!(!test_window.frame_wanted());
+
+                window.refresh_buffers();
+                assert!(test_window.frame_wanted(), "an external surface advanced");
+                assert!(window.present_previous_scene_if_display_only(cx));
+                assert!(!test_window.frame_wanted());
+
+                window.on_next_frame(|_, _| {});
+                assert!(test_window.frame_wanted(), "a callback waits for a frame");
+                window.next_frame_callbacks.take();
+                assert!(!test_window.frame_wanted());
+            })
+            .unwrap();
     }
 
     /// `refresh_buffers` alone is answered by re-presenting the last scene: no

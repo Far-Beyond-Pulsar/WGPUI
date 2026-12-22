@@ -346,7 +346,6 @@ impl Tiling {
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(crate) struct RequestFrameOptions {
-    pub(crate) require_presentation: bool,
     /// Force refresh of all rendering states when true
     pub(crate) force_render: bool,
     /// The compositor took the last frame: a new one may be built. `false`
@@ -424,6 +423,10 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn update_accessibility(&self, _tree: &mut dyn FnMut() -> native_accesskit::TreeUpdate) {}
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>);
+    /// Asks the window whether it has anything to do in a frame. A platform
+    /// that schedules frames itself must ask after running application code,
+    /// before it sleeps: marking a window dirty does not wake the platform.
+    fn on_frame_wanted(&self, _callback: Box<dyn FnMut() -> bool>) {}
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>);
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>);
     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>);
@@ -449,7 +452,6 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn composite_surface_frames(&self) -> bool {
         false
     }
-    fn present_framebuffer_only(&self);
     fn completed_frame(&self) {}
 
     /// Frame snapshot (`WGPUI_FRAME_SNAPSHOT`): what the renderer last put on
