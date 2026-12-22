@@ -10384,6 +10384,75 @@ mod test {
         );
     }
 
+    #[gpui::test]
+    fn duplicate_mouse_up_does_not_replay_stopped_click(cx: &mut TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+
+        use crate::{
+            InteractiveElement as _, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput,
+            StatefulInteractiveElement as _, div, point,
+        };
+
+        struct ClickView(Rc<RefCell<Vec<&'static str>>>);
+
+        impl crate::Render for ClickView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl crate::IntoElement {
+                let parent_clicks = self.0.clone();
+                let child_clicks = self.0.clone();
+                let child = div().id("child").size(px(40.)).on_click(move |_, _, cx| {
+                    let mut clicks = child_clicks.borrow_mut();
+                    if clicks.is_empty() {
+                        cx.stop_propagation();
+                    }
+                    clicks.push("child");
+                });
+                div()
+                    .id("parent")
+                    .size_full()
+                    .on_click(move |_, _, _| parent_clicks.borrow_mut().push("parent"))
+                    .child(child)
+            }
+        }
+
+        let clicks = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.open_window(size(px(100.), px(100.)), |_, _| ClickView(clicks.clone()));
+        cx.run_until_parked();
+
+        let position = point(px(20.), px(20.));
+        let down = PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Default::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        let up = PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Default::default(),
+            click_count: 1,
+        });
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_event(down.clone(), cx);
+                window.dispatch_event(up.clone(), cx);
+                assert_eq!(clicks.borrow().as_slice(), ["child"]);
+
+                // Both native release paths can dispatch before the next frame.
+                window.dispatch_event(up.clone(), cx);
+                assert_eq!(clicks.borrow().as_slice(), ["child"]);
+
+                window.dispatch_event(down, cx);
+                window.dispatch_event(up, cx);
+                assert_eq!(clicks.borrow().as_slice(), ["child", "child", "parent"]);
+            })
+            .expect("test window should still be open");
+    }
+
     struct FocusLeaf {
         focus: crate::FocusHandle,
         renders: std::rc::Rc<std::cell::Cell<usize>>,
