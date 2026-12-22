@@ -1,11 +1,9 @@
-use std::{
-    rc::Rc,
-    time::Duration,
-};
 use crate::time_ext::Instant;
+use std::{rc::Rc, time::Duration};
 
 use crate::{
-    AnyElement, App, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement, Window,
+    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
+    Pixels, Window,
 };
 
 pub use easing::*;
@@ -74,6 +72,8 @@ pub trait AnimationExt {
             element: Some(self),
             animator: Box::new(move |this, _, value| animator(this, value)),
             animations: smallvec::smallvec![animation],
+            running: false,
+            cycle: None,
         }
     }
 
@@ -92,18 +92,31 @@ pub trait AnimationExt {
             element: Some(self),
             animator: Box::new(animator),
             animations: animations.into(),
+            running: false,
+            cycle: None,
         }
     }
 }
 
 impl<E: IntoElement + 'static> AnimationExt for E {}
 
-/// A GPUI element that applies an animation to another element
+/// A GPUI element that applies an animation to another element.
+///
+/// It asks for another frame only while the next one could differ on screen:
+/// not when it has finished, not when it is not painted (hidden), and not, for a
+/// repeating animation, once it has stayed outside the visible area without
+/// moving for a whole cycle. Anything that brings it back repaints it, which
+/// starts the frames again.
 pub struct AnimationElement<E> {
     id: ElementId,
     element: Option<E>,
     animations: SmallVec<[Animation; 1]>,
     animator: Box<dyn Fn(E, usize, f32) -> E + 'static>,
+    /// Set by `request_layout`: the value will differ on a later frame.
+    running: bool,
+    /// Set by `request_layout`: the length of the current animation if it
+    /// repeats.
+    cycle: Option<Duration>,
 }
 
 impl<E> AnimationElement<E> {
@@ -126,6 +139,38 @@ impl<E: IntoElement + 'static> IntoElement for AnimationElement<E> {
 struct AnimationState {
     start: Instant,
     animation_ix: usize,
+    /// Where the element was last painted outside the visible area, and since
+    /// when it has been exactly there.
+    unseen: Option<(Bounds<Pixels>, Instant)>,
+}
+
+impl AnimationState {
+    /// Whether a running animation painted at `bounds`, clipped to `mask`,
+    /// needs another frame.
+    fn wants_frame(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        mask: Bounds<Pixels>,
+        cycle: Option<Duration>,
+    ) -> bool {
+        // A one-shot animation ends by itself, and may be on its way in.
+        let Some(cycle) = cycle else {
+            return true;
+        };
+        if bounds.intersects(&mask) {
+            self.unseen = None;
+            return true;
+        }
+        match self.unseen {
+            // The animator may be what moves the element out and back in, so
+            // only a whole cycle without movement shows that it never will.
+            Some((seen, since)) if seen == bounds => since.elapsed() < cycle,
+            _ => {
+                self.unseen = Some((bounds, Instant::now()));
+                true
+            }
+        }
+    }
 }
 
 impl<E: IntoElement + 'static> Element for AnimationElement<E> {
@@ -151,11 +196,21 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
             let mut state = state.unwrap_or_else(|| AnimationState {
                 start: Instant::now(),
                 animation_ix: 0,
+                unseen: None,
             });
             let animation_ix = state.animation_ix;
 
-            let mut delta = state.start.elapsed().as_secs_f32()
-                / self.animations[animation_ix].duration.as_secs_f32();
+            let duration = self.animations[animation_ix].duration;
+            let oneshot = self.animations[animation_ix].oneshot;
+            // An animation of no length is over at once; a repeating one never
+            // changes.
+            let mut delta = if !duration.is_zero() {
+                state.start.elapsed().as_secs_f32() / duration.as_secs_f32()
+            } else if oneshot {
+                f32::INFINITY
+            } else {
+                0.
+            };
 
             let mut done = false;
             if delta > 1.0 {
@@ -181,9 +236,8 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
             let element = self.element.take().expect("should only be called once");
             let mut element = (self.animator)(element, animation_ix, delta).into_any_element();
 
-            if !done {
-                window.request_animation_frame();
-            }
+            self.running = !done && (oneshot || !duration.is_zero());
+            self.cycle = (!oneshot).then_some(duration);
 
             ((element.request_layout(window, cx), element), state)
         })
@@ -203,15 +257,31 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
 
     fn paint(
         &mut self,
-        _id: Option<&GlobalElementId>,
+        global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        _bounds: crate::Bounds<crate::Pixels>,
+        bounds: crate::Bounds<crate::Pixels>,
         element: &mut Self::RequestLayoutState,
         _: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
         element.paint(window, cx);
+
+        // Asked for here rather than in layout: a hidden subtree is laid out
+        // but never painted.
+        if !self.running {
+            return;
+        }
+        let mask = window.content_mask().bounds;
+        let cycle = self.cycle;
+        let wants_frame =
+            window.with_element_state(global_id.unwrap(), |state: Option<AnimationState>, _| {
+                let mut state = state.expect("request_layout stored the animation state");
+                (state.wants_frame(bounds, mask, cycle), state)
+            });
+        if wants_frame {
+            window.request_animation_frame();
+        }
     }
 }
 
