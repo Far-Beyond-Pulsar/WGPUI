@@ -712,6 +712,8 @@ impl Platform for CrossPlatform {
                 .expect("WgpuContext not initialized"),
             self.event_loop_proxy.clone(),
             self.compositor.clone(),
+            #[cfg(target_os = "macos")]
+            self.foreground_executor.clone(),
         );
 
         let success = with_active_context(&self.active_context, |event_loop, app_state| {
