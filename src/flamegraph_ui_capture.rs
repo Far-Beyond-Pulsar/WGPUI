@@ -473,6 +473,13 @@ static UI_TREE_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// already been taken by [`take_completed_ui_tree_capture`].
 static COMPLETED_UI_TREE_CAPTURE: parking_lot::Mutex<Option<UiTreeCapture>> = parking_lot::Mutex::new(None);
 
+/// The hash [`ElementAttribution::global_id_hash`](crate::ElementAttribution)
+/// and [`UiElementNode::global_id_hash`] hold for `id`, for matching a
+/// recorded span against a live element.
+pub fn element_id_hash(id: &GlobalElementId) -> u64 {
+    crate::hash_global_element_id(id)
+}
+
 /// Arm a one-shot UI-tree capture: element tree, layout, style, and Scene
 /// data for the very next `Window::draw()` call that actually draws (a
 /// window with drawing skipped, e.g. `cx.mode.skip_drawing()`, does not
