@@ -17,9 +17,10 @@
 
 use crate::instance::{ElementInstance, SiblingSegments};
 use crate::layer::LayerItem;
+use crate::time_ext::Instant;
 use crate::util::ResultExt;
 use crate::{
-    AbsoluteLength, Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, Bounds, ClickEvent,
+    AbsoluteLength, Action, Animation, AnyDrag, AnyElement, AnyTooltip, AnyView, App, Bounds, ClickEvent,
     ContentMask, DispatchPhase, Display, Element, ElementGeometry, ElementId, Entity, EntityId,
     FocusHandle, FrameEffectCallback, Global, GlobalElementId, Hitbox, HitboxBehavior, HitboxId,
     InspectorElementId, InstanceKey, IntoElement, Invalidation, IsZero, KeyContext, KeyDownEvent,
@@ -47,7 +48,7 @@ use std::{
     time::Duration,
 };
 
-use super::ImageCacheProvider;
+use super::{ImageCacheProvider, transition::StyleTransition};
 
 const DRAG_THRESHOLD: f64 = 2.;
 const TOOLTIP_SHOW_DELAY: Duration = Duration::from_millis(500);
@@ -1271,6 +1272,25 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Change gradually, over the duration and with the easing of `animation`,
+    /// when the style of this element does: under the pointer, pressed, focused
+    /// or because it is rendered with another one.
+    ///
+    /// This covers the background, the border color, the shadows and the
+    /// opacity. Everything else changes at once, and so do gradients. An element
+    /// appears with the style it has, without a transition.
+    ///
+    /// The view that has the element is rendered for each frame of the
+    /// transition, so put many such elements in views of their own, or in ones
+    /// that are [cached](crate::AnyView::cached).
+    fn transition(mut self, animation: Animation) -> Self
+    where
+        Self: Sized,
+    {
+        self.interactivity().transition = Some(animation);
+        self
+    }
+
     /// Set the given styles to be applied when this element's group is active.
     fn group_active(
         mut self,
@@ -2123,7 +2143,11 @@ impl Element for Div {
         // limitation of this phase, not a correctness compromise — divs with
         // static styling, which dominate any real layer's subtree, still
         // benefit fully.
-        if self.interactivity.hover_style.is_some()
+        //
+        // One with a transition can look different although its authored style
+        // is the same, too.
+        if self.interactivity.transition.is_some()
+            || self.interactivity.hover_style.is_some()
             || self.interactivity.group_hover_style.is_some()
             || self.interactivity.active_style.is_some()
             || self.interactivity.group_active_style.is_some()
@@ -2638,6 +2662,7 @@ pub struct Interactivity {
     pub(crate) group_drag_over_styles: Vec<(TypeId, GroupStyle)>,
     pub(crate) active_style: Option<Box<StyleRefinement>>,
     pub(crate) group_active_style: Option<GroupStyle>,
+    pub(crate) transition: Option<Animation>,
     pub(crate) drag_over_styles: Vec<(
         TypeId,
         Box<dyn Fn(&dyn Any, &mut Window, &mut App) -> StyleRefinement>,
@@ -2977,7 +3002,25 @@ impl Interactivity {
                 let mut element_state =
                     element_state.map(|element_state| element_state.unwrap_or_default());
 
-                let style = self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
+                let mut style =
+                    self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
+                if let Some(element_state) = element_state.as_mut() {
+                    match self.transition.as_ref() {
+                        Some(animation) => {
+                            let changing = StyleTransition::advance(
+                                &mut element_state.transition,
+                                &mut style,
+                                animation,
+                                Instant::now(),
+                                bounds.intersects(&window.content_mask().bounds),
+                            );
+                            if changing {
+                                window.request_animation_frame();
+                            }
+                        }
+                        None => element_state.transition = None,
+                    }
+                }
 
                 // Phase 5 (issue #61): record this element's final, hover/
                 // focus/drag-inclusive resolved style for an in-progress
@@ -3859,6 +3902,7 @@ pub struct InteractiveElementState {
     pub(crate) pending_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
+    pub(crate) transition: Option<StyleTransition>,
 }
 
 /// Whether or not the element or a group that contains it is clicked by the mouse.
