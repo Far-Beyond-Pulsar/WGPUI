@@ -6,6 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 
+use crate::time_ext::Instant;
 use futures::{AsyncReadExt, Future};
 use image::{
     AnimationDecoder, DynamicImage, Frame, ImageError, ImageFormat, Rgba,
@@ -20,12 +21,11 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use crate::time_ext::Instant;
 
+use crate::util::ResultExt;
 #[cfg(not(target_family = "wasm"))]
 use std::str::FromStr;
 use thiserror::Error;
-use crate::util::ResultExt;
 
 use super::{Stateful, StatefulInteractiveElement};
 
@@ -261,6 +261,8 @@ struct ImgState {
     frame_index: usize,
     last_frame_time: Option<Instant>,
     started_loading: Option<(Instant, Task<()>)>,
+    /// The wake-up for the next frame of an animated image, and when it is due.
+    next_frame: Option<(Instant, Task<()>)>,
 }
 
 /// The image layout state between frames
@@ -317,6 +319,7 @@ impl Element for Img {
                     frame_index: 0,
                     last_frame_time: None,
                     started_loading: None,
+                    next_frame: None,
                 })
             });
 
@@ -350,8 +353,16 @@ impl Element for Img {
                                         if elapsed >= frame_duration {
                                             state.frame_index =
                                                 (state.frame_index + 1) % frame_count;
-                                            state.last_frame_time =
-                                                Some(current_time - (elapsed - frame_duration));
+                                            // After a gap (the image was not on
+                                            // screen) carry on from here rather
+                                            // than race through missed frames.
+                                            let late = elapsed - frame_duration;
+                                            let carry = if late > frame_duration {
+                                                Duration::ZERO
+                                            } else {
+                                                late
+                                            };
+                                            state.last_frame_time = Some(current_time - carry);
                                         }
                                     } else {
                                         state.last_frame_time = Some(current_time);
@@ -389,10 +400,6 @@ impl Element for Img {
                                     }
                                     _ => Length::Definite(image_size.height.into()),
                                 };
-                            }
-
-                            if global_id.is_some() && data.frame_count() > 1 {
-                                window.request_animation_frame();
                             }
                         }
                         Some(_err) => {
@@ -434,7 +441,11 @@ impl Element for Img {
                 },
             );
 
-            layout_state.frame_index = frame_index;
+            // Read again: the frame may just have advanced, and nothing draws
+            // again until the next one is due.
+            layout_state.frame_index = state
+                .as_ref()
+                .map_or(frame_index, |state| state.frame_index);
 
             ((layout_id, layout_state), state)
         })
@@ -477,6 +488,8 @@ impl Element for Img {
         cx: &mut App,
     ) {
         let source = self.source.clone();
+        // Set when an animated image is painted: how long its frame stays up.
+        let mut frame_delay = None;
         self.interactivity.paint(
             global_id,
             inspector_id,
@@ -492,6 +505,9 @@ impl Element for Img {
                     window,
                     cx,
                 ) {
+                    if data.frame_count() > 1 {
+                        frame_delay = Some(Duration::from(data.delay(layout_state.frame_index)));
+                    }
                     let new_bounds = self
                         .style
                         .object_fit
@@ -513,8 +529,46 @@ impl Element for Img {
                     replacement.paint(window, cx);
                 }
             },
-        )
+        );
+
+        // An image that is hidden or scrolled out of view wakes nothing.
+        if let (Some(delay), Some(global_id)) = (frame_delay, global_id)
+            && bounds.intersects(&window.content_mask().bounds)
+        {
+            schedule_next_frame(global_id, delay, window, cx);
+        }
     }
+}
+
+/// Notify the current view when the animated image at `global_id` is due to
+/// show its next frame.
+fn schedule_next_frame(
+    global_id: &GlobalElementId,
+    delay: Duration,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.with_element_state(global_id, |state: Option<ImgState>, window| {
+        let mut state = state.expect("request_layout stored the image state");
+        if let Some(shown) = state.last_frame_time {
+            let due = shown + delay;
+            let now = Instant::now();
+            if state
+                .next_frame
+                .as_ref()
+                .is_none_or(|(at, _)| *at != due || *at <= now)
+            {
+                let view = window.current_view();
+                let wait = due.saturating_duration_since(now);
+                let task = window.spawn(cx, async move |cx| {
+                    cx.background_executor().timer(wait).await;
+                    cx.update(move |_, cx| cx.notify(view)).ok();
+                });
+                state.next_frame = Some((due, task));
+            }
+        }
+        ((), state)
+    });
 }
 
 impl Styled for Img {
@@ -649,7 +703,9 @@ impl Asset for ImageAssetLoader {
                 }
                 #[cfg(target_family = "wasm")]
                 Resource::Uri(_) => {
-                    return Err(ImageCacheError::Asset("HTTP URIs not supported on WASM".into()));
+                    return Err(ImageCacheError::Asset(
+                        "HTTP URIs not supported on WASM".into(),
+                    ));
                 }
                 Resource::Embedded(path) => {
                     let data = asset_source.load(&path).ok().flatten();
