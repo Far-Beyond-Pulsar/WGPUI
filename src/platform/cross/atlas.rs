@@ -746,7 +746,7 @@ mod tests {
         const WIDTH: u32 = 40_000;
         const GREEN: Rgba<u8> = Rgba([0, 255, 0, 255]);
         const WHITE: Rgba<u8> = Rgba([255; 4]);
-        let image = RgbaImage::from_fn(WIDTH, 4, |x, _| if x < WIDTH / 2 { GREEN } else { WHITE });
+        let image = RgbaImage::from_fn(WIDTH, 40, |x, _| if x < WIDTH / 2 { GREEN } else { WHITE });
         let image = Arc::new(RenderImage::new([Frame::new(image)]));
 
         let window = cx.open_window(size(px(200.), px(100.)), move |_, _| Picture(image));
