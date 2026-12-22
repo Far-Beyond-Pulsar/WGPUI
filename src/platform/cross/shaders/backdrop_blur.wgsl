@@ -115,35 +115,36 @@ fn fs_backdrop_filter(input: BackdropFilterVarying) -> @location(0) vec4<f32> {
         // Cap effective radius so the dynamic loops remain manageable on FXC/DX.
         let max_blur_radius = 32.0;
         let effective_blur_radius = min(blur_radius, max_blur_radius);
-        let kernel_size = i32(ceil(effective_blur_radius * 2.0));
         let sigma = max(effective_blur_radius / 2.0, 0.0001);
+        // Three deviations hold 99% of a Gaussian. Per axis, the pixel in the
+        // middle has a sample of its own; the others share one per two.
+        let samples = i32(ceil(sigma * 1.5));
 
         // Use explicit loops to avoid WGSL `for` unroll pressure on FXC.
-        var dy = -kernel_size;
+        var dy = -samples;
         loop {
-            if dy > kernel_size {
+            if dy > samples {
                 break;
             }
 
-            var dx = -kernel_size;
+            var dx = -samples;
             loop {
-                if dx > kernel_size {
+                if dx > samples {
                     break;
                 }
 
-                let offset = vec2<f32>(f32(dx), f32(dy));
-                let weight = gaussian(length(offset), sigma);
+                let index = vec2<f32>(f32(dx), f32(dy));
+                // Between the two pixels it stands for, so linear filtering
+                // averages them.
+                let offset = sign(index) * (abs(index) * 2.0 - 0.5);
+                let pixels = (1.0 + abs(sign(index.x))) * (1.0 + abs(sign(index.y)));
+                let weight = gaussian(length(offset), sigma) * pixels;
 
-                let sample_pos = pixel_position + offset;
-                let sample_uv = sample_pos / globals.viewport_size;
-
-                // Clamp UV to valid range
-                if sample_uv.x >= 0.0 && sample_uv.x <= 1.0 && sample_uv.y >= 0.0 && sample_uv.y <= 1.0 {
-                    // Use explicit LOD in dynamic loops (FXC can't derive gradients reliably here).
-                    let sample_color = textureSampleLevel(backdrop_texture, backdrop_sampler, sample_uv, 0.0);
-                    blurred_color += sample_color * weight;
-                    total_weight += weight;
-                }
+                // The sampler clamps to the edge.
+                let sample_uv = (pixel_position + offset) / globals.viewport_size;
+                // Use explicit LOD in dynamic loops (FXC can't derive gradients reliably here).
+                blurred_color += textureSampleLevel(backdrop_texture, backdrop_sampler, sample_uv, 0.0) * weight;
+                total_weight += weight;
 
                 dx += 1;
             }
