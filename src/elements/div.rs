@@ -3897,19 +3897,21 @@ pub(crate) enum ActiveTooltip {
 
 pub(crate) fn clear_active_tooltip(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
-    window: &mut Window,
+    owner_view: EntityId,
+    cx: &mut App,
 ) {
     match active_tooltip.borrow_mut().take() {
-        None => {}
-        Some(ActiveTooltip::WaitingForShow { .. }) => {}
-        Some(ActiveTooltip::Visible { .. }) => window.refresh(),
-        Some(ActiveTooltip::WaitingForHide { .. }) => window.refresh(),
+        None | Some(ActiveTooltip::WaitingForShow { .. }) => {}
+        Some(ActiveTooltip::Visible { .. } | ActiveTooltip::WaitingForHide { .. }) => {
+            cx.notify(owner_view)
+        }
     }
 }
 
 pub(crate) fn clear_active_tooltip_if_not_hoverable(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
-    window: &mut Window,
+    owner_view: EntityId,
+    cx: &mut App,
 ) {
     let should_clear = match active_tooltip.borrow().as_ref() {
         None => false,
@@ -3919,7 +3921,7 @@ pub(crate) fn clear_active_tooltip_if_not_hoverable(
     };
     if should_clear {
         active_tooltip.borrow_mut().take();
-        window.refresh();
+        cx.notify(owner_view);
     }
 }
 
@@ -3944,6 +3946,9 @@ pub(crate) fn register_tooltip_mouse_handlers(
     check_is_hovered_during_prepaint: Rc<dyn Fn(&Window) -> bool>,
     window: &mut Window,
 ) {
+    // The view that has the element asks for the tooltip while it is
+    // prepainted, so it is the one to repaint when that changes.
+    let owner_view = window.current_view();
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
         let build_tooltip = build_tooltip.clone();
@@ -3951,6 +3956,8 @@ pub(crate) fn register_tooltip_mouse_handlers(
         move |_: &MouseMoveEvent, phase, window, cx| {
             handle_tooltip_mouse_move(
                 &active_tooltip,
+                tooltip_id,
+                owner_view,
                 &build_tooltip,
                 &check_is_hovered,
                 &check_is_hovered_during_prepaint,
@@ -3963,18 +3970,18 @@ pub(crate) fn register_tooltip_mouse_handlers(
 
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
-        move |_: &MouseDownEvent, _phase, window: &mut Window, _cx| {
+        move |_: &MouseDownEvent, _phase, window: &mut Window, cx| {
             if !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
-                clear_active_tooltip_if_not_hoverable(&active_tooltip, window);
+                clear_active_tooltip_if_not_hoverable(&active_tooltip, owner_view, cx);
             }
         }
     });
 
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
-        move |_: &ScrollWheelEvent, _phase, window: &mut Window, _cx| {
+        move |_: &ScrollWheelEvent, _phase, window: &mut Window, cx| {
             if !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
-                clear_active_tooltip_if_not_hoverable(&active_tooltip, window);
+                clear_active_tooltip_if_not_hoverable(&active_tooltip, owner_view, cx);
             }
         }
     });
@@ -3989,6 +3996,8 @@ pub(crate) fn register_tooltip_mouse_handlers(
 ///
 fn handle_tooltip_mouse_move(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
+    tooltip_id: Option<TooltipId>,
+    owner_view: EntityId,
     build_tooltip: &Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
     check_is_hovered: &Rc<dyn Fn(&Window) -> bool>,
     check_is_hovered_during_prepaint: &Rc<dyn Fn(&Window) -> bool>,
@@ -4002,6 +4011,7 @@ fn handle_tooltip_mouse_move(
         None,
         CancelShow,
         ScheduleShow,
+        UpdateVisible,
     }
 
     let action = match active_tooltip.borrow().as_ref() {
@@ -4021,9 +4031,17 @@ fn handle_tooltip_mouse_move(
                 Action::CancelShow
             }
         }
-        // These are handled in check_visible_and_update.
-        Some(ActiveTooltip::Visible { .. }) | Some(ActiveTooltip::WaitingForHide { .. }) => {
-            Action::None
+        // What to do about these is decided in `check_visible_and_update`, in
+        // the frame asked for here.
+        Some(tooltip @ (ActiveTooltip::Visible { .. } | ActiveTooltip::WaitingForHide { .. })) => {
+            let stays = matches!(tooltip, ActiveTooltip::Visible { .. });
+            let is_hovered = check_is_hovered(window)
+                || tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window));
+            if is_hovered != stays && phase.bubble() {
+                Action::UpdateVisible
+            } else {
+                Action::None
+            }
         }
     };
 
@@ -4033,6 +4051,7 @@ fn handle_tooltip_mouse_move(
             // Cancel waiting to show tooltip when it is no longer hovered.
             active_tooltip.borrow_mut().take();
         }
+        Action::UpdateVisible => cx.notify(owner_view),
         Action::ScheduleShow => {
             let delayed_show_task = window.spawn(cx, {
                 let active_tooltip = active_tooltip.clone();
@@ -4060,6 +4079,7 @@ fn handle_tooltip_mouse_move(
                                                     tooltip_is_hoverable,
                                                     &check_is_hovered_during_prepaint,
                                                     tooltip_bounds,
+                                                    owner_view,
                                                     window,
                                                     cx,
                                                 )
@@ -4070,7 +4090,7 @@ fn handle_tooltip_mouse_move(
                                 }
                             });
                         *active_tooltip.borrow_mut() = new_tooltip;
-                        window.refresh();
+                        cx.notify(owner_view);
                     })
                     .ok();
                 }
@@ -4092,6 +4112,7 @@ fn handle_tooltip_check_visible_and_update(
     tooltip_is_hoverable: bool,
     check_is_hovered: &Rc<dyn Fn(&Window) -> bool>,
     tooltip_bounds: Bounds<Pixels>,
+    owner_view: EntityId,
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
@@ -4130,7 +4151,7 @@ fn handle_tooltip_check_visible_and_update(
 
     match action {
         Action::None => {}
-        Action::Hide => clear_active_tooltip(active_tooltip, window),
+        Action::Hide => clear_active_tooltip(active_tooltip, owner_view, cx),
         Action::ScheduleHide(tooltip) => {
             let delayed_hide_task = window.spawn(cx, {
                 let active_tooltip = active_tooltip.clone();
@@ -4139,7 +4160,7 @@ fn handle_tooltip_check_visible_and_update(
                         .timer(HOVERABLE_TOOLTIP_HIDE_DELAY)
                         .await;
                     if active_tooltip.borrow_mut().take().is_some() {
-                        cx.update(|window, _cx| window.refresh()).ok();
+                        cx.update(|_, cx| cx.notify(owner_view)).ok();
                     }
                 }
             });
@@ -4570,9 +4591,10 @@ impl ScrollHandle {
 mod tooltip_tests {
     use super::*;
     use crate::{
-        AppContext as _, Context, Modifiers, Render, TestAppContext,
-        VisualTestContext, div, util::FluentBuilder as _,
+        AppContext as _, Context, Modifiers, Render, TestAppContext, VisualTestContext, div,
+        util::FluentBuilder as _,
     };
+    use std::cell::Cell;
 
     struct Tooltip;
 
@@ -4649,5 +4671,57 @@ mod tooltip_tests {
         });
         cx.run_until_parked();
         assert!(!tooltip_shown(cx));
+    }
+
+    #[gpui::test]
+    fn a_tooltip_goes_away_when_the_mouse_leaves_its_element(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| Panel::default());
+        assert!(hover_target(cx));
+
+        cx.simulate_mouse_move(point(px(300.), px(300.)), None, Modifiers::default());
+        cx.run_until_parked();
+        assert!(!tooltip_shown(cx));
+    }
+
+    #[gpui::test]
+    fn a_tooltip_repaints_only_the_view_that_has_it(cx: &mut TestAppContext) {
+        struct Sibling(Rc<Cell<usize>>);
+
+        impl Render for Sibling {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div()
+            }
+        }
+
+        struct Root {
+            panel: Entity<Panel>,
+            sibling: Entity<Sibling>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let whole = StyleRefinement::default().absolute().size_full();
+                div()
+                    .size_full()
+                    .child(AnyView::from(self.sibling.clone()).cached(whole.clone()))
+                    .child(AnyView::from(self.panel.clone()).cached(whole))
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view({
+            let renders = renders.clone();
+            move |_, cx| Root {
+                panel: cx.new(|_| Panel::default()),
+                sibling: cx.new(|_| Sibling(renders)),
+            }
+        });
+        let before = renders.get();
+        assert!(hover_target(cx));
+        cx.simulate_mouse_move(point(px(300.), px(300.)), None, Modifiers::default());
+        cx.run_until_parked();
+        assert!(!tooltip_shown(cx));
+        assert_eq!(renders.get(), before);
     }
 }

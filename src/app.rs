@@ -772,7 +772,7 @@ impl App {
                 windows: SlotMap::with_key(),
                 window_update_stack: Vec::new(),
                 window_handles: FxHashMap::default(),
-                focus_handles: Arc::new(RwLock::new(SlotMap::with_key())),
+                focus_handles: Arc::new(FocusMap::default()),
                 keymap: Rc::new(RefCell::new(Keymap::default())),
                 keyboard_layout,
                 keyboard_mapper,
@@ -1036,6 +1036,16 @@ impl App {
     ) {
         let mut tracked_entities =
             std::mem::take(self.tracked_entities.entry(window_handle.id).or_default());
+        for entity in entities {
+            self.current_window_by_entity
+                .insert(*entity, window_handle.id);
+        }
+        // Most frames access what the last one did.
+        if tracked_entities == *entities {
+            self.tracked_entities
+                .insert(window_handle.id, tracked_entities);
+            return;
+        }
         for entity in tracked_entities.iter() {
             self.window_invalidators_by_entity
                 .entry(*entity)
@@ -1048,8 +1058,6 @@ impl App {
                 .entry(*entity)
                 .or_default()
                 .insert(window_handle.id, invalidator.clone());
-            self.current_window_by_entity
-                .insert(*entity, window_handle.id);
         }
         tracked_entities.clear();
         tracked_entities.extend(entities.iter().copied());
@@ -1561,25 +1569,17 @@ impl App {
 
     /// Repeatedly called during `flush_effects` to handle a focused handle being dropped.
     fn release_dropped_focus_handles(&mut self) {
-        self.focus_handles
-            .clone()
-            .write()
-            .retain(|handle_id, focus| {
-                if focus.ref_count.load(SeqCst) == 0 {
-                    for window_handle in self.windows() {
-                        window_handle
-                            .update(self, |_, window, _| {
-                                if window.focus == Some(handle_id) {
-                                    window.blur();
-                                }
-                            })
-                            .unwrap();
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
+        for released in self.focus_handles.clone().take_released() {
+            for window_handle in self.windows() {
+                window_handle
+                    .update(self, |_, window, _| {
+                        if window.focus == Some(released) {
+                            window.blur();
+                        }
+                    })
+                    .log_err();
+            }
+        }
     }
 
     fn apply_notify_effect(&mut self, emitter: EntityId) {

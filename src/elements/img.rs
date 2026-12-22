@@ -261,6 +261,29 @@ struct ImgState {
     frame_index: usize,
     last_frame_time: Option<Instant>,
     started_loading: Option<(Instant, Task<()>)>,
+    /// Repaints the view when the next frame of an animation is due.
+    next_frame: Option<Task<()>>,
+}
+
+impl ImgState {
+    /// Move to the frame of an animation that should show at `now`. Returns
+    /// how long until the one after it is due.
+    fn advance_frame(&mut self, data: &RenderImage, now: Instant) -> Duration {
+        let last_frame_time = *self.last_frame_time.get_or_insert(now);
+        let elapsed = now - last_frame_time;
+        let frame_duration = Duration::from(data.delay(self.frame_index));
+        if elapsed < frame_duration {
+            return frame_duration - elapsed;
+        }
+
+        self.frame_index = (self.frame_index + 1) % data.frame_count();
+        let next_frame_duration = Duration::from(data.delay(self.frame_index));
+        // An animation that was not drawn for a while carries on from where it
+        // was, rather than rushing through the frames it missed.
+        let overdue = (elapsed - frame_duration).min(next_frame_duration);
+        self.last_frame_time = Some(now - overdue);
+        next_frame_duration - overdue
+    }
 }
 
 /// The image layout state between frames
@@ -317,10 +340,11 @@ impl Element for Img {
                     frame_index: 0,
                     last_frame_time: None,
                     started_loading: None,
+                    next_frame: None,
                 })
             });
 
-            let frame_index = state.as_ref().map(|state| state.frame_index).unwrap_or(0);
+            let mut frame_index = state.as_ref().map(|state| state.frame_index).unwrap_or(0);
 
             let layout_id = self.interactivity.request_layout(
                 global_id,
@@ -339,23 +363,23 @@ impl Element for Img {
                     ) {
                         Some(Ok(data)) => {
                             if let Some(state) = &mut state {
-                                let frame_count = data.frame_count();
-                                if frame_count > 1 {
-                                    let current_time = Instant::now();
-                                    if let Some(last_frame_time) = state.last_frame_time {
-                                        let elapsed = current_time - last_frame_time;
-                                        let frame_duration =
-                                            Duration::from(data.delay(state.frame_index));
+                                // The source may have changed to an image with
+                                // fewer frames.
+                                if frame_index >= data.frame_count() {
+                                    frame_index = 0;
+                                    state.frame_index = 0;
+                                    state.last_frame_time = None;
+                                }
+                                state.next_frame = None;
+                                if data.frame_count() > 1 {
+                                    let next_frame_in = state.advance_frame(&data, Instant::now());
+                                    frame_index = state.frame_index;
 
-                                        if elapsed >= frame_duration {
-                                            state.frame_index =
-                                                (state.frame_index + 1) % frame_count;
-                                            state.last_frame_time =
-                                                Some(current_time - (elapsed - frame_duration));
-                                        }
-                                    } else {
-                                        state.last_frame_time = Some(current_time);
-                                    }
+                                    let current_view = window.current_view();
+                                    state.next_frame = Some(window.spawn(cx, async move |cx| {
+                                        cx.background_executor().timer(next_frame_in).await;
+                                        cx.update(|_, cx| cx.notify(current_view)).ok();
+                                    }));
                                 }
                                 state.started_loading = None;
                             }
@@ -389,10 +413,6 @@ impl Element for Img {
                                     }
                                     _ => Length::Definite(image_size.height.into()),
                                 };
-                            }
-
-                            if global_id.is_some() && data.frame_count() > 1 {
-                                window.request_animation_frame();
                             }
                         }
                         Some(_err) => {
@@ -710,6 +730,91 @@ impl Asset for ImageAssetLoader {
                     .map_err(Into::into)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Context, ParentElement as _, Render, TestAppContext, div};
+    use image::{Delay, Frame, RgbaImage};
+
+    fn animation(delays: &[u32]) -> Arc<RenderImage> {
+        let frames: SmallVec<[Frame; 1]> = delays
+            .iter()
+            .map(|delay| {
+                let delay = Delay::from_numer_denom_ms(*delay, 1);
+                Frame::from_parts(RgbaImage::new(1, 1), 0, 0, delay)
+            })
+            .collect();
+        Arc::new(RenderImage::new(frames))
+    }
+
+    #[test]
+    fn an_animation_shows_each_frame_for_its_delay() {
+        let data = animation(&[100, 50]);
+        let start = Instant::now();
+        let at = |milliseconds| start + Duration::from_millis(milliseconds);
+        let mut state = ImgState {
+            frame_index: 0,
+            last_frame_time: None,
+            started_loading: None,
+            next_frame: None,
+        };
+        let mut show = |milliseconds| {
+            let next_frame_in = state.advance_frame(&data, at(milliseconds));
+            (state.frame_index, next_frame_in.as_millis())
+        };
+
+        assert_eq!(show(0), (0, 100));
+        assert_eq!(show(40), (0, 60));
+        // Late by 10 ms, which the next frame makes up for.
+        assert_eq!(show(110), (1, 40));
+        assert_eq!(show(150), (0, 100));
+        // Not drawn for ten seconds.
+        assert_eq!(show(10_150), (1, 0));
+        assert_eq!(show(10_151), (0, 99));
+    }
+
+    struct Picture(Arc<RenderImage>);
+
+    impl Render for Picture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(img(self.0.clone()).id("picture"))
+        }
+    }
+
+    #[gpui::test]
+    fn an_animation_wants_no_frame_until_its_next_one_is_due(cx: &mut TestAppContext) {
+        let window: crate::AnyWindowHandle = cx
+            .add_window(|_, _| Picture(animation(&[60_000, 60_000])))
+            .into();
+        let test_window = cx.test_window(window);
+        window
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear();
+                window.present();
+                assert!(!test_window.frame_wanted());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn an_animation_can_be_replaced_by_one_with_fewer_frames(cx: &mut TestAppContext) {
+        // No delay: every draw shows the next frame.
+        let window = cx.add_window(|_, _| Picture(animation(&[0, 0, 0])));
+        crate::AnyWindowHandle::from(window)
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear();
+                window.draw(cx).clear();
+            })
+            .unwrap();
+        window
+            .update(cx, |picture, _, cx| {
+                picture.0 = animation(&[0]);
+                cx.notify();
+            })
+            .unwrap();
     }
 }
 
