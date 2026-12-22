@@ -1325,9 +1325,18 @@ pub(crate) fn debug_mouse() -> bool {
 
 /// Cross-DLL discriminator for actions, computed from the action name (e.g. "editor::SaveCurrentFile").
 /// Action names are defined in source and are consistent across compilation units.
+///
+/// A listener casts the action it is given, so the type's layout is part of
+/// this: of two different types with one name, only one that cannot be read out
+/// of bounds can match.
 pub(crate) fn action_name_hash<T: crate::Action>() -> u64 {
+    action_discriminator(T::name_for_type(), std::alloc::Layout::new::<T>())
+}
+
+fn action_discriminator(name: &str, layout: std::alloc::Layout) -> u64 {
     let mut hasher = collections::FxHasher::default();
-    T::name_for_type().hash(&mut hasher);
+    name.hash(&mut hasher);
+    layout.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1342,9 +1351,7 @@ pub(crate) fn action_name_hash<T: crate::Action>() -> u64 {
 /// plugin's own keybindings fire. `Action::name()` is a plain per-instance trait method with no
 /// registry dependency, so hashing it directly works for host and plugin actions alike.
 fn action_instance_discriminator(action: &dyn Action) -> u64 {
-    let mut hasher = collections::FxHasher::default();
-    action.name().hash(&mut hasher);
-    hasher.finish()
+    action_discriminator(action.name(), std::alloc::Layout::for_value(action))
 }
 
 /// A mouse listener entry with a type discriminator for cross-DLL event dispatch.

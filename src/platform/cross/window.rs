@@ -12,6 +12,7 @@ use crate::{
     ResizeEdge, Size, WgpuSurfaceHandle, WindowAppearance, WindowBackgroundAppearance,
     WindowBounds,
 };
+use anyhow::Context as _;
 use std::{
     cell::{Cell, OnceCell, RefCell},
     sync::Arc,
@@ -322,7 +323,7 @@ impl CrossWindow {
         }
     }
 
-    pub(crate) fn initialize(&self, winit_window: winit::window::Window) {
+    pub(crate) fn initialize(&self, winit_window: winit::window::Window) -> anyhow::Result<()> {
         let initial_size = winit_window.inner_size();
 
         #[cfg(target_os = "windows")]
@@ -359,11 +360,12 @@ impl CrossWindow {
             let context = self.0.wgpu_context.borrow().clone();
             let renderer = self
                 .make_renderer(context, initial_size.width, initial_size.height)
-                .expect("Failed to create renderer");
+                .context("no renderer for the window")?;
 
             self.set_renderer(renderer);
             self.window().request_redraw();
         }
+        Ok(())
     }
 
     /// Give the window's compositor target `renderer` (and its swapchain),
