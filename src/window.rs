@@ -4152,7 +4152,6 @@ impl Window {
         self.invalidator.set_phase(DrawPhase::Prepaint);
         self.tooltip_bounds.take();
 
-        let viewport_width = self.viewport_size.width;
         #[cfg(any(feature = "inspector", debug_assertions))]
         let inspector_width = {
             if let Some(inspector) = &self.inspector {

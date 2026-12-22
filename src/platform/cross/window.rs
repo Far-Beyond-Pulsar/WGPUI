@@ -132,7 +132,7 @@ impl CrossWindow {
             wgpu_context: RefCell::new(wgpu_context.clone()),
             compositor,
             compositor_key,
-            sprite_atlas: Arc::new(WgpuAtlas::new(wgpu_context.clone())),
+            sprite_atlas: Arc::new(WgpuAtlas::new(wgpu_context)),
             event_loop_proxy,
             state: CrossWindowState::default(),
             force_next_draw: Cell::new(false),
@@ -150,9 +150,9 @@ impl CrossWindow {
         let window = self.window().clone();
         let atlas = self.0.sprite_atlas.clone();
         if self.0.compositor.is_threaded() {
-            WgpuRenderer::new_unconfigured(context, window, atlas, width, height, 4)
+            WgpuRenderer::new_unconfigured(context, window, atlas, width, height)
         } else {
-            WgpuRenderer::new(context, window, atlas, width, height, 4)
+            WgpuRenderer::new(context, window, atlas, width, height)
         }
     }
 

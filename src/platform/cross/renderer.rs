@@ -1,47 +1,19 @@
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 use collections::{FxHashMap, FxHashSet};
 use wgpu::util::DeviceExt;
 use wgpu::CurrentSurfaceTexture;
 
 use crate::{
-    AtlasTextureId, AtlasTile, BackdropFilter, DevicePixels, FilterBoundary, GpuSpecs,
-    GradientStop, LayerKey, LinearColorStop, MonochromeSprite, Pixels, PlatformAtlas,
-    PrimitiveBatch, Quad, ScaledPixels, Scene, TransformationMatrix, color, geometry,
+    AtlasTextureId, BackdropFilter, DevicePixels, FilterBoundary, GpuSpecs, LayerKey, PlatformAtlas,
+    PrimitiveBatch, Scene, geometry,
     platform::cross::{
         atlas::WgpuAtlas,
         render_context::{WgpuContext, ensure_buffer_size},
         slab::{SlabKind, MIN_CLASS},
         slab_gpu::{self, GpuLayerTransform, SlabGpuBuffers, SlabRegistry, SyncPlan},
-        surface_registry::SurfaceId,
     },
 };
-
-const fn map_attributes<const N: usize>(
-    attribs: &'static [wgpu::VertexAttribute; N],
-    location_offset: u32,
-    offset_offset: wgpu::BufferAddress,
-) -> [wgpu::VertexAttribute; N] {
-    let mut result = [wgpu::VertexAttribute {
-        offset: 0,
-        shader_location: 0,
-        // NOTE(mdeand): Dummy format, will be overwritten.
-        format: wgpu::VertexFormat::Uint8x2,
-    }; N];
-    let mut i = 0;
-
-    while i < result.len() {
-        result[i] = wgpu::VertexAttribute {
-            offset: attribs[i].offset + offset_offset,
-            shader_location: attribs[i].shader_location + location_offset,
-            format: attribs[i].format,
-        };
-        i += 1;
-    }
-
-    result
-}
 
 /// Fragment-stage translate-undo edits, per shader: patterns that must occur
 /// exactly once in that shader's body and get rewritten to route through
@@ -205,157 +177,6 @@ fn slab_shader_source(name: &str, group: u32, body: &'static str) -> std::borrow
     std::borrow::Cow::Owned(source)
 }
 
-impl color::Hsla {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 4] = &[
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(color::Hsla, h) as wgpu::BufferAddress,
-            shader_location: 0,
-            format: wgpu::VertexFormat::Float32,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(color::Hsla, s) as wgpu::BufferAddress,
-            shader_location: 1,
-            format: wgpu::VertexFormat::Float32,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(color::Hsla, l) as wgpu::BufferAddress,
-            shader_location: 2,
-            format: wgpu::VertexFormat::Float32,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(color::Hsla, a) as wgpu::BufferAddress,
-            shader_location: 3,
-            format: wgpu::VertexFormat::Float32,
-        },
-    ];
-}
-
-impl color::GradientStop {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 2] = &[
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(GradientStop, color) as wgpu::BufferAddress,
-            shader_location: 0,
-            format: wgpu::VertexFormat::Float32x4,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(GradientStop, position) as wgpu::BufferAddress,
-            shader_location: 1,
-            format: wgpu::VertexFormat::Float32,
-        },
-    ];
-}
-
-impl color::LinearColorStop {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 2] = &[
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(LinearColorStop, color) as wgpu::BufferAddress,
-            shader_location: 0,
-            format: wgpu::VertexFormat::Float32x4,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(LinearColorStop, percentage) as wgpu::BufferAddress,
-            shader_location: 1,
-            format: wgpu::VertexFormat::Float32,
-        },
-    ];
-}
-
-impl color::Background {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 9] = &{
-        let linear_color_stop_vertex_attributes = map_attributes(
-            GradientStop::VERTEX_ATTRIBUTES,
-            7,
-            std::mem::offset_of!(color::Background, colors) as wgpu::BufferAddress,
-        );
-
-        [
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::Background, tag) as wgpu::BufferAddress,
-                shader_location: 0,
-                format: wgpu::VertexFormat::Uint32,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::Background, color_space) as wgpu::BufferAddress,
-                shader_location: 1,
-                format: wgpu::VertexFormat::Uint32,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::Background, solid) as wgpu::BufferAddress,
-                shader_location: 2,
-                format: wgpu::VertexFormat::Uint32,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::Background, param0) as wgpu::BufferAddress,
-                shader_location: 3,
-                format: wgpu::VertexFormat::Float32,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::Background, param1) as wgpu::BufferAddress,
-                shader_location: 4,
-                format: wgpu::VertexFormat::Float32,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::Background, param2) as wgpu::BufferAddress,
-                shader_location: 5,
-                format: wgpu::VertexFormat::Float32,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::Background, param3) as wgpu::BufferAddress,
-                shader_location: 6,
-                format: wgpu::VertexFormat::Float32,
-            },
-            linear_color_stop_vertex_attributes[0],
-            linear_color_stop_vertex_attributes[1],
-            // wgpu::VertexAttribute {
-            //     offset: std::mem::offset_of!(color::Background, pad) as wgpu::BufferAddress,
-            //     shader_location: 9,
-            //     format: wgpu::VertexFormat::Uint8,
-            // },
-        ]
-    };
-}
-
-impl color::TextColor {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 7] = &{
-        let linear_color_stop_vertex_attributes = map_attributes(
-            LinearColorStop::VERTEX_ATTRIBUTES,
-            4,
-            std::mem::offset_of!(color::TextColor, colors) as wgpu::BufferAddress,
-        );
-
-        [
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::TextColor, tag) as wgpu::BufferAddress,
-                shader_location: 0,
-                format: wgpu::VertexFormat::Uint32,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::TextColor, color_space) as wgpu::BufferAddress,
-                shader_location: 1,
-                format: wgpu::VertexFormat::Uint32,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::TextColor, solid) as wgpu::BufferAddress,
-                shader_location: 2,
-                format: wgpu::VertexFormat::Uint32,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::TextColor, gradient_angle_or_reserved)
-                    as wgpu::BufferAddress,
-                shader_location: 3,
-                format: wgpu::VertexFormat::Float32,
-            },
-            linear_color_stop_vertex_attributes[0],
-            linear_color_stop_vertex_attributes[1],
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::TextColor, pad) as wgpu::BufferAddress,
-                shader_location: 6,
-                format: wgpu::VertexFormat::Uint32,
-            },
-        ]
-    };
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct GlobalParams {
@@ -368,103 +189,11 @@ struct GlobalParams {
 // byte size up to a multiple of its 16-byte binding alignment.
 const _: () = assert!(std::mem::size_of::<GlobalParams>() == 16);
 
-impl GlobalParams {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 3] = &[
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(GlobalParams, viewport_size) as wgpu::BufferAddress,
-            shader_location: 0,
-            format: wgpu::VertexFormat::Float32x2,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(GlobalParams, premultimated_alpha) as wgpu::BufferAddress,
-            shader_location: 1,
-            format: wgpu::VertexFormat::Uint32,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(GlobalParams, pad) as wgpu::BufferAddress,
-            shader_location: 2,
-            format: wgpu::VertexFormat::Uint32,
-        },
-    ];
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Bounds {
     origin: [f32; 2],
     size: [f32; 2],
-}
-
-impl geometry::Corners<ScaledPixels> {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 4] = &[
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(geometry::Corners<ScaledPixels>, top_left)
-                as wgpu::BufferAddress,
-            shader_location: 0,
-            format: wgpu::VertexFormat::Float32,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(geometry::Corners<ScaledPixels>, top_right)
-                as wgpu::BufferAddress,
-            shader_location: 1,
-            format: wgpu::VertexFormat::Float32,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(geometry::Corners<ScaledPixels>, bottom_right)
-                as wgpu::BufferAddress,
-            shader_location: 2,
-            format: wgpu::VertexFormat::Float32,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(geometry::Corners<ScaledPixels>, bottom_left)
-                as wgpu::BufferAddress,
-            shader_location: 3,
-            format: wgpu::VertexFormat::Float32,
-        },
-    ];
-}
-
-impl geometry::Edges<ScaledPixels> {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 4] = &[
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(geometry::Edges<ScaledPixels>, top) as wgpu::BufferAddress,
-            shader_location: 0,
-            format: wgpu::VertexFormat::Float32,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(geometry::Edges<ScaledPixels>, right)
-                as wgpu::BufferAddress,
-            shader_location: 1,
-            format: wgpu::VertexFormat::Float32,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(geometry::Edges<ScaledPixels>, bottom)
-                as wgpu::BufferAddress,
-            shader_location: 2,
-            format: wgpu::VertexFormat::Float32,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(geometry::Edges<ScaledPixels>, left)
-                as wgpu::BufferAddress,
-            shader_location: 3,
-            format: wgpu::VertexFormat::Float32,
-        },
-    ];
-}
-
-impl Bounds {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 2] = &[
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(Bounds, origin) as wgpu::BufferAddress,
-            shader_location: 0,
-            format: wgpu::VertexFormat::Float32x2,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(Bounds, size) as wgpu::BufferAddress,
-            shader_location: 1,
-            format: wgpu::VertexFormat::Float32x2,
-        },
-    ];
 }
 
 #[repr(C)]
@@ -475,100 +204,6 @@ struct SurfaceParams {
     color_conversion: u32,
     _pad: [u32; 3],
     _tail_pad: [u32; 4],
-}
-
-impl Quad {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 22] = &{
-        let bounds_vertex_attributes = map_attributes(
-            Bounds::VERTEX_ATTRIBUTES,
-            2,
-            std::mem::offset_of!(Quad, bounds) as wgpu::BufferAddress,
-        );
-
-        let content_mask_vertex_attributes = map_attributes(
-            Bounds::VERTEX_ATTRIBUTES,
-            4,
-            std::mem::offset_of!(Quad, content_mask) as wgpu::BufferAddress,
-        );
-
-        let background_vertex_attributes = map_attributes(
-            color::Background::VERTEX_ATTRIBUTES,
-            6,
-            std::mem::offset_of!(Quad, background) as wgpu::BufferAddress,
-        );
-
-        let border_color_vertex_attributes = map_attributes(
-            color::Hsla::VERTEX_ATTRIBUTES,
-            11,
-            std::mem::offset_of!(Quad, border_color) as wgpu::BufferAddress,
-        );
-
-        let corner_radii_vertex_attributes = map_attributes(
-            geometry::Corners::<ScaledPixels>::VERTEX_ATTRIBUTES,
-            15,
-            std::mem::offset_of!(Quad, corner_radii) as wgpu::BufferAddress,
-        );
-
-        let border_widths_vertex_attributes = map_attributes(
-            geometry::Edges::<ScaledPixels>::VERTEX_ATTRIBUTES,
-            19,
-            std::mem::offset_of!(Quad, border_widths) as wgpu::BufferAddress,
-        );
-
-        [
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(Quad, order) as wgpu::BufferAddress,
-                shader_location: 0,
-                format: wgpu::VertexFormat::Uint32,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(Quad, border_style) as wgpu::BufferAddress,
-                shader_location: 1,
-                format: wgpu::VertexFormat::Uint32,
-            },
-            bounds_vertex_attributes[0],
-            bounds_vertex_attributes[1],
-            content_mask_vertex_attributes[0],
-            content_mask_vertex_attributes[1],
-            background_vertex_attributes[0],
-            background_vertex_attributes[1],
-            background_vertex_attributes[2],
-            background_vertex_attributes[3],
-            border_color_vertex_attributes[0],
-            border_color_vertex_attributes[1],
-            border_color_vertex_attributes[2],
-            border_color_vertex_attributes[3],
-            corner_radii_vertex_attributes[0],
-            corner_radii_vertex_attributes[1],
-            corner_radii_vertex_attributes[2],
-            corner_radii_vertex_attributes[3],
-            border_widths_vertex_attributes[0],
-            border_widths_vertex_attributes[1],
-            border_widths_vertex_attributes[2],
-            border_widths_vertex_attributes[3],
-        ]
-    };
-}
-
-#[repr(C)]
-struct QuadsData {
-    globals: GlobalParams,
-}
-
-#[repr(C)]
-struct ShadowsData {
-    globals: GlobalParams,
-}
-
-#[repr(C)]
-struct PathRasterizationData {
-    globals: GlobalParams,
-}
-
-struct PathsData {
-    globals: GlobalParams,
-    t_sprite: wgpu::TextureView,
-    s_sprite: wgpu::Sampler,
 }
 
 /// Per-vertex data uploaded to the GPU for path rendering.
@@ -586,250 +221,6 @@ struct GpuPathVertex {
 // Stride expected by `array<GpuPathVertex>` in paths.wgsl's storage buffer.
 const _: () = assert!(std::mem::size_of::<GpuPathVertex>() == 48);
 
-struct UnderlinesData {
-    globals: GlobalParams,
-}
-
-struct MonoSpritesData {
-    globals: GlobalParams,
-    gamma_ratios: [f32; 4],
-    grayscale_enhanced_contrast: f32,
-    t_sprite: wgpu::TextureView,
-    s_sprite: wgpu::Sampler,
-}
-
-struct PolySpritesData {
-    globals: GlobalParams,
-    t_sprite: wgpu::TextureView,
-    s_sprite: wgpu::Sampler,
-}
-
-struct SurfacesData {
-    globals: GlobalParams,
-    surface_params: SurfaceParams,
-    t_y: wgpu::TextureView,
-    t_cb_cr: wgpu::TextureView,
-    s_texture: wgpu::Sampler,
-}
-
-struct PathSprite {
-    bounds: geometry::Bounds<f32>,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PathRasterizationVertex {
-    xy_position: geometry::Point<ScaledPixels>,
-    st_position: geometry::Point<f32>,
-    color: color::Background,
-    bounds: geometry::Bounds<f32>,
-}
-
-impl PathRasterizationVertex {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 10] = &{
-        let color_vertex_attributes = map_attributes(
-            color::Background::VERTEX_ATTRIBUTES,
-            2,
-            std::mem::offset_of!(PathRasterizationVertex, color) as wgpu::BufferAddress,
-        );
-
-        let bounds_vertex_attributes = map_attributes(
-            Bounds::VERTEX_ATTRIBUTES,
-            8,
-            std::mem::offset_of!(PathRasterizationVertex, bounds) as wgpu::BufferAddress,
-        );
-
-        [
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(PathRasterizationVertex, xy_position)
-                    as wgpu::BufferAddress,
-                shader_location: 0,
-                format: wgpu::VertexFormat::Float32x2,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(PathRasterizationVertex, st_position)
-                    as wgpu::BufferAddress,
-                shader_location: 1,
-                format: wgpu::VertexFormat::Float32x2,
-            },
-            color_vertex_attributes[0],
-            color_vertex_attributes[1],
-            color_vertex_attributes[2],
-            color_vertex_attributes[3],
-            color_vertex_attributes[4],
-            color_vertex_attributes[5],
-            bounds_vertex_attributes[0],
-            bounds_vertex_attributes[1],
-        ]
-    };
-
-    fn layout() -> wgpu::VertexBufferLayout<'static> {
-        wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<PathRasterizationVertex>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: Self::VERTEX_ATTRIBUTES,
-        }
-    }
-}
-
-impl AtlasTextureId {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 2] = &{
-        [
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(AtlasTextureId, index) as wgpu::BufferAddress,
-                format: wgpu::VertexFormat::Uint32,
-                shader_location: 0,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(AtlasTextureId, kind) as wgpu::BufferAddress,
-                format: wgpu::VertexFormat::Uint32,
-                shader_location: 1,
-            },
-        ]
-    };
-}
-
-#[repr(C)]
-struct AtlasBounds {
-    origin: [i32; 2],
-    size: [i32; 2],
-}
-
-impl AtlasBounds {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 2] = &{
-        [
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(AtlasBounds, origin) as wgpu::BufferAddress,
-                format: wgpu::VertexFormat::Sint32x2,
-                shader_location: 0,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(AtlasBounds, size) as wgpu::BufferAddress,
-                format: wgpu::VertexFormat::Sint32x2,
-                shader_location: 1,
-            },
-        ]
-    };
-}
-
-impl AtlasTile {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 6] = &{
-        let texture_id_vertex_attributes = map_attributes(
-            AtlasTextureId::VERTEX_ATTRIBUTES,
-            0,
-            std::mem::offset_of!(AtlasTile, texture_id) as wgpu::BufferAddress,
-        );
-
-        let bounds_vertex_attributes = map_attributes(
-            AtlasBounds::VERTEX_ATTRIBUTES,
-            4,
-            std::mem::offset_of!(AtlasTile, bounds) as wgpu::BufferAddress,
-        );
-
-        [
-            texture_id_vertex_attributes[0],
-            texture_id_vertex_attributes[1],
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(AtlasTile, tile_id) as wgpu::BufferAddress,
-                format: wgpu::VertexFormat::Uint32,
-                shader_location: 2,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(AtlasTile, padding) as wgpu::BufferAddress,
-                format: wgpu::VertexFormat::Uint32,
-                shader_location: 3,
-            },
-            bounds_vertex_attributes[0],
-            bounds_vertex_attributes[1],
-        ]
-    };
-}
-
-impl TransformationMatrix {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 2] = &{
-        [
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(TransformationMatrix, rotation_scale)
-                    as wgpu::BufferAddress,
-                format: wgpu::VertexFormat::Float32x4,
-                shader_location: 0,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(TransformationMatrix, translation)
-                    as wgpu::BufferAddress,
-                format: wgpu::VertexFormat::Float32x2,
-                shader_location: 1,
-            },
-        ]
-    };
-}
-
-impl MonochromeSprite {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 21] = &{
-        let bounds_vertex_attributes = map_attributes(
-            Bounds::VERTEX_ATTRIBUTES,
-            2,
-            std::mem::offset_of!(MonochromeSprite, bounds) as wgpu::BufferAddress,
-        );
-
-        let content_mask_vertex_attributes = map_attributes(
-            Bounds::VERTEX_ATTRIBUTES,
-            4,
-            std::mem::offset_of!(MonochromeSprite, content_mask) as wgpu::BufferAddress,
-        );
-
-        let text_color_vertex_attributes = map_attributes(
-            color::TextColor::VERTEX_ATTRIBUTES,
-            6,
-            std::mem::offset_of!(MonochromeSprite, text_color) as wgpu::BufferAddress,
-        );
-
-        let tile_vertex_attributes = map_attributes(
-            AtlasTile::VERTEX_ATTRIBUTES,
-            8,
-            std::mem::offset_of!(MonochromeSprite, tile) as wgpu::BufferAddress,
-        );
-
-        let transformation_matrix_vertex_attributes = map_attributes(
-            TransformationMatrix::VERTEX_ATTRIBUTES,
-            14,
-            std::mem::offset_of!(MonochromeSprite, transformation) as wgpu::BufferAddress,
-        );
-
-        [
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(MonochromeSprite, order) as wgpu::BufferAddress,
-                format: wgpu::VertexFormat::Uint32,
-                shader_location: 0,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(MonochromeSprite, pad) as wgpu::BufferAddress,
-                format: wgpu::VertexFormat::Uint32,
-                shader_location: 1,
-            },
-            bounds_vertex_attributes[0],
-            bounds_vertex_attributes[1],
-            content_mask_vertex_attributes[0],
-            content_mask_vertex_attributes[1],
-            text_color_vertex_attributes[0],
-            text_color_vertex_attributes[1],
-            text_color_vertex_attributes[2],
-            text_color_vertex_attributes[3],
-            text_color_vertex_attributes[4],
-            text_color_vertex_attributes[5],
-            text_color_vertex_attributes[6],
-            tile_vertex_attributes[0],
-            tile_vertex_attributes[1],
-            tile_vertex_attributes[2],
-            tile_vertex_attributes[3],
-            tile_vertex_attributes[4],
-            tile_vertex_attributes[5],
-            transformation_matrix_vertex_attributes[0],
-            transformation_matrix_vertex_attributes[1],
-        ]
-    };
-}
-
 #[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct ColorAdjustments {
@@ -843,8 +234,6 @@ struct ColorAdjustments {
 const _: () = assert!(std::mem::size_of::<ColorAdjustments>() == 32);
 
 struct WgpuPipelines {
-    color_targets: Vec<Option<wgpu::ColorTargetState>>,
-
     quads_bind_group_layout: wgpu::BindGroupLayout,
     shadows_bind_group_layout: wgpu::BindGroupLayout,
     backdrop_filters_bind_group_layout: wgpu::BindGroupLayout,
@@ -882,7 +271,6 @@ impl WgpuPipelines {
     pub fn new(
         context: &WgpuContext,
         surface_configuration: &wgpu::SurfaceConfiguration,
-        _path_sample_count: u32,
         globals_buffer: &wgpu::Buffer,
         color_adjustments_buffer: &wgpu::Buffer,
     ) -> Self {
@@ -1389,8 +777,6 @@ impl WgpuPipelines {
         // --------------------------------------------------------------------
 
         Self {
-            color_targets: color_targets.to_vec(),
-
             quads_bind_group_layout,
             shadows_bind_group_layout,
             backdrop_filters_bind_group_layout,
@@ -1628,7 +1014,6 @@ impl WgpuPipelines {
 }
 
 struct RenderingParameters {
-    path_sample_count: u32,
     gamma_ratios: [f32; 4],
     grayscale_enhanced_contrast: f32,
 }
@@ -2270,10 +1655,6 @@ impl RenderingParameters {
     fn from_env() -> Self {
         use std::env;
 
-        let path_sample_count = env::var("ZED_PATH_SAMPLE_COUNT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(4);
         let gamma = env::var("ZED_FONTS_GAMMA")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -2287,7 +1668,6 @@ impl RenderingParameters {
             .max(0.0);
 
         Self {
-            path_sample_count,
             gamma_ratios,
             grayscale_enhanced_contrast,
         }
@@ -2393,10 +1773,6 @@ pub struct WgpuRenderer {
     pipelines: WgpuPipelines,
     rendering_parameters: RenderingParameters,
 
-    // cache bind groups for each double-buffered surface (index 0/1)
-    surface_bind_groups:
-        Mutex<HashMap<crate::platform::cross::surface_registry::SurfaceId, [wgpu::BindGroup; 2]>>,
-
     /// What a frame is painted into before it is copied to the swapchain.
     persistent_framebuffer: FrameTexture,
     pending_frame_captures: Vec<PendingFrameCapture>,
@@ -2483,7 +1859,6 @@ impl WgpuRenderer {
         atlas: Arc<WgpuAtlas>,
         width: u32,
         height: u32,
-        path_sample_count: u32,
     ) -> anyhow::Result<Self> {
         let surface = context.instance.create_surface(window.clone())?;
 
@@ -2548,7 +1923,6 @@ impl WgpuRenderer {
             atlas,
             width,
             height,
-            path_sample_count,
             format,
             alpha_mode,
             present_mode,
@@ -2565,10 +1939,9 @@ impl WgpuRenderer {
         atlas: Arc<WgpuAtlas>,
         width: u32,
         height: u32,
-        path_sample_count: u32,
     ) -> anyhow::Result<Self> {
         let renderer =
-            Self::new_unconfigured(context, window, atlas, width, height, path_sample_count)?;
+            Self::new_unconfigured(context, window, atlas, width, height)?;
         anyhow::ensure!(
             renderer.reconfigure_surface(),
             "Failed to configure window surface"
@@ -2648,7 +2021,6 @@ impl WgpuRenderer {
             atlas,
             width,
             height,
-            0,
             wgpu::TextureFormat::Rgba8Unorm,
             wgpu::CompositeAlphaMode::Opaque,
             wgpu::PresentMode::Fifo,
@@ -2838,7 +2210,6 @@ impl WgpuRenderer {
         atlas: Arc<WgpuAtlas>,
         width: u32,
         height: u32,
-        path_sample_count: u32,
         format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
         present_mode: wgpu::PresentMode,
@@ -2903,7 +2274,6 @@ impl WgpuRenderer {
         let pipelines = WgpuPipelines::new(
             context.as_ref(),
             &surface_configuration,
-            path_sample_count,
             &globals_buffer,
             &color_adjustments_buffer,
         );
@@ -2920,7 +2290,7 @@ impl WgpuRenderer {
         );
 
         Self {
-            context: context.clone(),
+            context,
             surface,
             window: None,
             recreates_lost_surface: true,
@@ -2934,7 +2304,6 @@ impl WgpuRenderer {
             surface_sampler,
             pipelines,
             rendering_parameters: RenderingParameters::from_env(),
-            surface_bind_groups: Mutex::new(HashMap::new()),
             persistent_framebuffer,
             pending_frame_captures: Vec::new(),
             texture_exports: Default::default(),

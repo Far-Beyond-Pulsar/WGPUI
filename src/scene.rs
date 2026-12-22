@@ -17,9 +17,6 @@ use std::{
 use crate::platform::cross::slab::SlabKind;
 use crate::scene_pack::PackedLayer;
 
-#[allow(non_camel_case_types, unused)]
-pub(crate) type PathVertex_ScaledPixels = PathVertex<ScaledPixels>;
-
 pub(crate) type DrawOrder = u32;
 
 /// One ordering scope: a `BoundsTree` starting at zero, plus where the scope

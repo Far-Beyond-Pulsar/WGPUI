@@ -508,16 +508,6 @@ impl ListState {
         self.0.borrow_mut().set_offset_from_scrollbar(point);
     }
 
-    /// Update smooth scrolling state and return whether the visual offset changed, indicating that a re-render is needed.
-    fn update_smooth_scroll(&mut self) -> bool {
-        self.0.borrow_mut().smooth_scroll.update()
-    }
-
-    /// Get the current visual scroll offset, which may be different from the logical scroll offset if smooth scrolling is enabled.
-    fn visual_scroll_offset(&self) -> Pixels {
-        self.0.borrow().smooth_scroll.current()
-    }
-
     /// Returns the maximum scroll offset according to the items we have measured.
     /// This value remains constant while dragging to prevent the scrollbar from moving away unexpectedly.
     pub fn max_offset_for_scrollbar(&self) -> Size<Pixels> {

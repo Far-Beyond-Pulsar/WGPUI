@@ -1,15 +1,14 @@
 use crate::{
-    BackgroundExecutor, Capslock, DevicePixels, DummyKeyboardMapper, ExternalPaths, FileDropEvent,
+    BackgroundExecutor, Capslock, DummyKeyboardMapper, ExternalPaths, FileDropEvent,
     ForegroundExecutor, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent,
     MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform,
     PlatformInput, PlatformWindow as _, PriorityQueueReceiver, RunnableVariant, ScrollWheelEvent,
-    Size, WgpuOptions,
+    WgpuOptions,
     platform::cross::{
         compositor::Compositor,
         dispatcher::{CrossEvent, Dispatcher},
         keyboard::CrossKeyboardLayout,
         render_context::{ContextSlot, WgpuContext},
-        renderer::WgpuRenderer,
         text_system::CosmicTextSystem,
         window::{CrossWindow, ImeCompositionState},
     },
@@ -326,7 +325,7 @@ impl CrossPlatform {
 
         let dispatcher = Arc::new(Dispatcher::new(main_tx, event_loop_proxy.clone()));
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
-        let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
+        let foreground_executor = ForegroundExecutor::new(dispatcher);
 
         let text_system = Arc::new(CosmicTextSystem::with_locale(locale));
         let compositor = if headless {
@@ -493,7 +492,12 @@ impl Platform for CrossPlatform {
 
         let mut command = std::process::Command::new(&binary_path);
         command.args(std::env::args_os().skip(1));
-        if let Err(err) = command.spawn() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "nothing is left to block: the app quits right after"
+        )]
+        let spawned = command.spawn();
+        if let Err(err) = spawned {
             log::error!("failed to restart app with executable {binary_path:?}: {err:?}");
             return;
         }
@@ -1896,7 +1900,7 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
 
                     let result = match window.0.state.callbacks.on_input.take() {
                         Some(mut cb) => {
-                            let result = cb(platform_event.clone());
+                            let result = cb(platform_event);
                             window.0.state.callbacks.on_input.set(Some(cb));
                             result
                         }
@@ -2635,7 +2639,7 @@ fn winit_key_to_keystroke(
                     && !modifiers.alt
                 {
                     if modifiers.shift {
-                        Some(ch.to_uppercase().to_string())
+                        Some(ch.to_uppercase())
                     } else {
                         Some(ch.to_string())
                     }
