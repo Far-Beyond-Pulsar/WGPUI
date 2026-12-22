@@ -797,18 +797,16 @@ mod tests {
             let frame = Frame::new(RgbaImage::new(1, 1));
             Arc::new(RenderImage::new(vec![frame; frames]))
         };
-        let window = cx.add_window(|_, _| Picture(animation(3)));
+        let window = cx.add_window(|_, _| Picture(animation(100)));
         crate::AnyWindowHandle::from(window)
             .update(cx, |_, window, cx| window.draw(cx).clear())
             .unwrap();
-        for frames in [2, 1] {
-            window
-                .update(cx, |picture, _, cx| {
-                    picture.0 = animation(frames);
-                    cx.notify();
-                })
-                .unwrap();
-        }
+        window
+            .update(cx, |picture, _, cx| {
+                picture.0 = animation(1);
+                cx.notify();
+            })
+            .unwrap();
     }
 }
 
