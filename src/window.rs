@@ -5711,16 +5711,22 @@ impl Window {
         }
     }
 
-    pub(crate) fn is_bounds_occluded(&self, bounds: Bounds<Pixels>) -> bool {
-        if !crate::occlusion::enabled() {
-            return false;
-        }
-        let occluders = self
-            .layers
-            .values()
-            .filter_map(|layer| layer.opaque_bounds)
-            .collect::<Vec<_>>();
-        crate::occlusion::fully_covered(bounds, &occluders)
+    /// [`Hitbox::is_hovered`] for the frame being prepainted, once everything
+    /// but the tooltip has its hitboxes. The element may have inserted `hitbox`
+    /// in an earlier frame and have another one now, so it is found by where
+    /// it is rather than by its id.
+    pub(crate) fn is_hovered_in_next_frame(&self, hitbox: &Hitbox) -> bool {
+        let hit_test = self.next_frame.hit_test_with_pending(
+            self.mouse_position,
+            &self.layers,
+            &self.pending_layer_origins,
+        );
+        let hovered = &hit_test.ids[..hit_test.hover_hitbox_count];
+        self.next_frame.hitboxes.iter().any(|candidate| {
+            candidate.layer == hitbox.layer
+                && candidate.local_bounds == hitbox.local_bounds
+                && hovered.contains(&candidate.id)
+        })
     }
 
     /// Stamp a culled layer and everything nested in it as visited. A culled
