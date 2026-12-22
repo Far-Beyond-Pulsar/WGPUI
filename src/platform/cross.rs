@@ -13,6 +13,7 @@ pub mod resize_detector;
 mod single_instance;
 pub mod slab;
 pub mod slab_gpu;
+pub(crate) mod surface_health;
 pub mod surface_registry;
 pub mod text_system;
 #[cfg(not(target_family = "wasm"))]

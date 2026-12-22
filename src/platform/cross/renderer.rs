@@ -12,6 +12,7 @@ use crate::{
         render_context::{WgpuContext, ensure_buffer_size},
         slab::{SlabKind, MIN_CLASS},
         slab_gpu::{self, GpuLayerTransform, SlabGpuBuffers, SlabRegistry, SyncPlan},
+        surface_health::SurfaceHealth,
     },
 };
 
@@ -100,7 +101,9 @@ const IMPL_VERTEX_SHADERS: &[&str] = &[
 /// cut to what both textures hold. After a resize the swapchain image or the
 /// persistent framebuffer can briefly be a different size from the
 /// configuration, and a copy past a texture's bounds is a validation error
-/// (a panic in this renderer).
+/// (a panic in this renderer). This cannot catch a swapchain whose configure
+/// failed, since wgpu reports its images with the size asked for;
+/// [`SurfaceHealth`] keeps those from being acquired.
 fn common_copy_extent(
     width: u32,
     height: u32,
@@ -1759,6 +1762,7 @@ pub struct WgpuRenderer {
     window: Option<Arc<winit::window::Window>>,
     /// See [`Self::set_recreates_lost_surface`].
     recreates_lost_surface: bool,
+    surface_health: SurfaceHealth,
     needs_full_redraw: bool,
     headless_target: Option<wgpu::Texture>,
     surface_configuration: wgpu::SurfaceConfiguration,
@@ -1863,6 +1867,12 @@ impl WgpuRenderer {
         let surface = context.instance.create_surface(window.clone())?;
 
         let surface_capabilities = surface.get_capabilities(&context.adapter);
+        // Empty for an adapter that cannot present to it (a removed GPU).
+        anyhow::ensure!(
+            !surface_capabilities.formats.is_empty()
+                && !surface_capabilities.alpha_modes.is_empty(),
+            "The GPU cannot present to the window"
+        );
 
         // NOTE(mdeand): The shaders (hsla_to_rgba) output sRGB values directly, so we need a
         // NOTE(mdeand): non-sRGB surface format to avoid a double linear-to-sRGB conversion.
@@ -1929,10 +1939,12 @@ impl WgpuRenderer {
             uncapped_present_mode,
         );
         renderer.window = Some(window);
+        renderer.surface_health.require_configure();
         Ok(renderer)
     }
 
-    /// A renderer for `window` with its swapchain configured, ready to draw.
+    /// A renderer for `window`, its swapchain configured if the GPU allows it
+    /// now; else it is configured on a later frame.
     pub fn new(
         context: Arc<WgpuContext>,
         window: Arc<winit::window::Window>,
@@ -1940,12 +1952,8 @@ impl WgpuRenderer {
         width: u32,
         height: u32,
     ) -> anyhow::Result<Self> {
-        let renderer =
-            Self::new_unconfigured(context, window, atlas, width, height)?;
-        anyhow::ensure!(
-            renderer.reconfigure_surface(),
-            "Failed to configure window surface"
-        );
+        let mut renderer = Self::new_unconfigured(context, window, atlas, width, height)?;
+        renderer.reconfigure_surface();
         Ok(renderer)
     }
 
@@ -1953,8 +1961,25 @@ impl WgpuRenderer {
     /// threaded compositor does this on its own thread, so the UI thread
     /// never takes the submit gate's write side (a present on the compositor
     /// may be waiting for the UI thread's message loop).
-    pub(crate) fn configure_surface(&self) -> bool {
+    pub(crate) fn configure_surface(&mut self) -> bool {
         self.reconfigure_surface()
+    }
+
+    /// Whether the swapchain may be tried now: `false` while it waits out a
+    /// failure (see [`SurfaceHealth`]).
+    pub(crate) fn surface_due(&self) -> bool {
+        self.surface_health.due(crate::time_ext::Instant::now())
+    }
+
+    /// Back off after a swapchain failure, logging it now and then.
+    fn surface_failed(&mut self, what: &str, error: &dyn std::fmt::Display) {
+        if let Some(run) = self.surface_health.failed(crate::time_ext::Instant::now()) {
+            log::warn!(
+                "{what}: {error} (attempt {}, {:.1?} so far); keeping the last picture and retrying",
+                run.attempts,
+                run.lasted
+            );
+        }
     }
 
     /// The window this renderer presents to, handed back so it is dropped on
@@ -2294,6 +2319,7 @@ impl WgpuRenderer {
             surface,
             window: None,
             recreates_lost_surface: true,
+            surface_health: SurfaceHealth::default(),
             needs_full_redraw: true,
             headless_target: None,
             surface_configuration,
@@ -2344,20 +2370,24 @@ impl WgpuRenderer {
     /// Reconfigure the swapchain, excluding external render threads for the
     /// duration.
     ///
-    /// `Surface::configure` waits for the device to go idle and fails fatally
-    /// with `GpuWaitTimeout` if anything submits during that wait. Surfaces
+    /// `Surface::configure` waits for the device to go idle and fails with
+    /// `GpuWaitTimeout` if anything submits during that wait. Surfaces
     /// handed to external render threads (`WgpuSurfaceHandle`) share this
     /// device and queue, so the exclusive guard here is what keeps a window
     /// resize from racing them -- see `WgpuContext::gpu_submit_lock`'s doc
     /// comment for the full mechanism.
     ///
+    /// A failure leaves the swapchain unusable until a later call succeeds:
+    /// nothing is acquired from it meanwhile ([`SurfaceHealth`]).
+    ///
     /// All `Surface::configure` calls in this renderer must go through here.
-    fn reconfigure_surface(&self) -> bool {
+    fn reconfigure_surface(&mut self) -> bool {
         wgpui_scope!("wgpui: reconfigure_surface");
         let Some(surface) = self.surface.as_ref() else {
             return self.headless_target.is_some();
         };
-        let _exclusive = self.context.gpu_submit_lock.write();
+        self.surface_health.require_configure();
+        let exclusive = self.context.gpu_submit_lock.write();
         #[cfg(not(target_family = "wasm"))]
         let error_scope = self
             .context
@@ -2365,10 +2395,23 @@ impl WgpuRenderer {
             .push_error_scope(wgpu::ErrorFilter::Validation);
         surface.configure(&self.context.device, &self.surface_configuration);
         #[cfg(not(target_family = "wasm"))]
-        if let Some(error) = pollster::block_on(error_scope.pop()) {
-            log::error!("Failed to configure window surface: {error}");
+        let failure = pollster::block_on(error_scope.pop());
+        #[cfg(target_family = "wasm")]
+        let failure: Option<wgpu::Error> = None;
+        drop(exclusive);
+
+        // A lost device does not reach the error scope. Its callback reports
+        // it, and the platform replaces this renderer.
+        if self.context.is_lost() {
             return false;
         }
+        if let Some(error) = failure {
+            // The window draws again, which retries, even if nothing changes.
+            self.needs_full_redraw = true;
+            self.surface_failed("Failed to configure window surface", &error);
+            return false;
+        }
+        self.surface_health.configured();
         true
     }
 
@@ -2406,20 +2449,26 @@ impl WgpuRenderer {
     }
 
     fn acquire_surface_texture(&mut self) -> Option<wgpu::SurfaceTexture> {
+        if !self.surface_due() {
+            return None;
+        }
         if self.surface.is_none() {
             if !self.recreates_lost_surface {
                 return None;
             }
             match self.context.instance.create_surface(self.window.as_ref()?.clone()) {
-                Ok(surface) => self.surface = Some(surface),
+                Ok(surface) => {
+                    self.surface = Some(surface);
+                    self.surface_health.require_configure();
+                }
                 Err(error) => {
-                    log::error!("Failed to recreate window surface: {error}");
+                    self.surface_failed("Failed to recreate window surface", &error);
                     return None;
                 }
             }
-            if !self.reconfigure_surface() {
-                return None;
-            }
+        }
+        if self.surface_health.needs_configure() && !self.reconfigure_surface() {
+            return None;
         }
         #[cfg(not(target_family = "wasm"))]
         let error_scope = self
@@ -2436,12 +2485,21 @@ impl WgpuRenderer {
             surface.get_current_texture()
         };
         #[cfg(not(target_family = "wasm"))]
-        if let Some(error) = pollster::block_on(error_scope.pop()) {
-            log::error!("Failed to acquire window surface texture: {error}");
-        }
+        let scoped = pollster::block_on(error_scope.pop());
+        #[cfg(target_family = "wasm")]
+        let scoped: Option<wgpu::Error> = None;
         match texture {
             CurrentSurfaceTexture::Success(texture)
-            | CurrentSurfaceTexture::Suboptimal(texture) => return Some(texture),
+            | CurrentSurfaceTexture::Suboptimal(texture) => {
+                if let Some(run) = self.surface_health.succeeded(crate::time_ext::Instant::now()) {
+                    log::info!(
+                        "Window surface usable again after {} failed attempts in {:.1?}",
+                        run.attempts,
+                        run.lasted
+                    );
+                }
+                return Some(texture);
+            }
             CurrentSurfaceTexture::Outdated => {
                 self.needs_full_redraw = true;
                 self.reconfigure_surface();
@@ -2450,22 +2508,40 @@ impl WgpuRenderer {
                 // Reconfiguring a lost native surface cannot recover it.
                 // Drop its swapchain before creating another for the same window.
                 self.needs_full_redraw = true;
-                let _exclusive = self.context.gpu_submit_lock.write();
+                let exclusive = self.context.gpu_submit_lock.write();
                 #[cfg(not(target_family = "wasm"))]
-                if let Err(error) = self.context.device.poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: Some(std::time::Duration::from_secs(1)),
-                }) {
-                    log::error!("Failed to wait before recreating window surface: {error}");
-                    return None;
+                let waited = self
+                    .context
+                    .device
+                    .poll(wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: Some(std::time::Duration::from_secs(1)),
+                    })
+                    .map(|_| ());
+                #[cfg(target_family = "wasm")]
+                let waited: Result<(), wgpu::PollError> = Ok(());
+                if waited.is_ok() {
+                    drop(self.surface.take());
                 }
-                drop(self.surface.take());
+                drop(exclusive);
+                match waited {
+                    Ok(()) => self.surface_failed("Window surface lost", &"recreating it"),
+                    // Busy: the old swapchain stays until a later frame.
+                    Err(error) => self.surface_failed(
+                        "Failed to wait before recreating window surface",
+                        &error,
+                    ),
+                }
             }
             CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => {}
-            error => {
+            status => {
                 // Validation can also mean the device is lost. Reconfiguring
                 // that device only repeats the failure; its callback logs why.
-                log::error!("Skipping frame: window surface acquisition failed: {error:?}");
+                if !self.context.is_lost() {
+                    self.surface_health.require_configure();
+                    let reason = scoped.map_or_else(|| format!("{status:?}"), |e| e.to_string());
+                    self.surface_failed("Failed to acquire window surface texture", &reason);
+                }
             }
         }
         None

@@ -358,12 +358,19 @@ impl CrossWindow {
 
         if initial_size.width > 0 && initial_size.height > 0 {
             let context = self.0.wgpu_context.borrow().clone();
-            let renderer = self
-                .make_renderer(context, initial_size.width, initial_size.height)
-                .context("no renderer for the window")?;
-
-            self.set_renderer(renderer);
-            self.window().request_redraw();
+            // A busy GPU is not an error here: the renderer comes back with
+            // its swapchain still to be configured and retries it.
+            match self.make_renderer(context.clone(), initial_size.width, initial_size.height) {
+                Ok(renderer) => {
+                    self.set_renderer(renderer);
+                    self.window().request_redraw();
+                }
+                // Recovery rebuilds every window on the new device.
+                Err(error) if context.is_lost() => {
+                    log::error!("No renderer on the lost GPU device: {error:#}")
+                }
+                Err(error) => return Err(error.context("no renderer for the window")),
+            }
         }
         Ok(())
     }
