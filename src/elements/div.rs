@@ -1239,7 +1239,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// [`crate::layer::auto_layers_enabled`] for exactly what this does and
     /// does not buy on its own, and `docs/scroll-free-by-default.md` for the
     /// reasoning. In short: this is the *safe* half of "scroll should be
-    /// free" (instance reconciliation, persistent layout, local ordering for
+    /// free" (instance reconciliation, local ordering for
     /// this subtree — real wins with no correctness claim attached). It does
     /// NOT auto-enable the texture-retained overscroll buffer
     /// (`.layer_with_policy(LayerPolicy { overdraw_margin, .. })`), which
@@ -1587,12 +1587,6 @@ enum ChildReconciliation {
         bounds: Bounds<Pixels>,
         content_mask: ContentMask<Pixels>,
         accessed_entities: FxHashSet<EntityId>,
-        /// This child's own Taffy node for this frame (#93) — whatever
-        /// `request_layout.child_layout_ids[i]` already resolved to, whether
-        /// freshly created or itself reused. Carried through rather than
-        /// re-derived so `ElementInstance::layout` always names the node this
-        /// frame actually used, matching every other field here.
-        layout: LayoutId,
     },
 }
 
@@ -1663,28 +1657,10 @@ impl Element for Div {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut child_layout_ids = SmallVec::new();
 
-        // #93: computed up front, before `self.interactivity` is borrowed by
-        // the `request_layout` call below — `Element::diff_key` takes `&self`
-        // as a whole (it reads `self.children` too, for the recursive
-        // fingerprint), which would conflict with that call's own `&mut
-        // self.interactivity` borrow if computed from inside it.
-        let diff_key = self.diff_key(window);
-
         let image_cache = self
             .image_cache
             .as_mut()
             .map(|provider| provider.provide(window, cx));
-
-        // #93: same identity this div would use as a `.layer()` root for
-        // `prepaint`/`paint` (see `Div::prepaint`'s `layer_key`) — computed
-        // here too so `layout_layer_stack` can mirror `hitbox_layer_stack`'s
-        // scoping one phase earlier.
-        let layer_key = self
-            .interactivity
-            .layer
-            .as_ref()
-            .zip(global_id)
-            .map(|(_, global_id)| LayerKey::from_global_element_id(global_id));
 
         // Containment window (#96, docs/scroll-free-by-default.md §0.-2):
         // set up once, read-only, before anything below takes `&mut
@@ -1722,7 +1698,7 @@ impl Element for Div {
                 });
         let mut child_contained: SmallVec<[bool; 2]> = SmallVec::new();
 
-        let mut request = |window: &mut Window| {
+        let request = |window: &mut Window| {
             self.interactivity.request_layout(
                 global_id,
                 inspector_id,
@@ -1730,13 +1706,10 @@ impl Element for Div {
                 cx,
                 |style, window, cx| {
                     window.with_text_style(style.text_style().cloned(), |window| {
-                        let mut segments = SiblingSegments::default();
                         child_layout_ids = self
                             .children
                             .iter_mut()
-                            .enumerate()
-                            .map(|(index, child)| {
-                                let id = segments.segment(index, child.inner_id());
+                            .map(|child| {
                                 let contained_size = containment_window.as_mut().and_then(|w| {
                                     match w.decide(child.inner_estimated_size(window)) {
                                         super::scroll_buffer::ChildContainment::Contained(size) => {
@@ -1754,25 +1727,6 @@ impl Element for Div {
                                     // already knew for free. `prepaint`/`paint`
                                     // must also skip this child; see
                                     // `child_contained` above.
-                                    //
-                                    // Deliberately NOT cached across frames
-                                    // (a `Layer::contained_layouts`-style
-                                    // per-instance Taffy-node cache was tried
-                                    // and reverted): this closure's freshly
-                                    // built `child_layout_ids` is discarded
-                                    // whenever `request_layout_or_reuse`
-                                    // below decides the *container's own*
-                                    // node is reusable — in that case a
-                                    // cached placeholder id would be a live,
-                                    // "touched" Taffy node with no parent
-                                    // wiring it in, which a later frame's
-                                    // reuse attempt turns into a real crash
-                                    // (`invalid SlotMap key used` once the
-                                    // orphan is eventually swept and its slot
-                                    // recycled). Fresh insertion is correct;
-                                    // it just isn't free — see
-                                    // docs/scroll-free-by-default.md §0.-3
-                                    // for the measured cost this leaves open.
                                     window.request_layout(
                                         Style {
                                             size: Size {
@@ -1785,36 +1739,18 @@ impl Element for Div {
                                         cx,
                                     )
                                 } else {
-                                    // #93: pushed for the sole purpose of letting
-                                    // this child's own `request_layout` — several
-                                    // stack frames down, inside `child.request_layout`
-                                    // — resolve `window.current_instance_key()` to
-                                    // its own path when it reaches its own
-                                    // `request_layout_or_reuse` call. Mirrors
-                                    // `prepaint_reconciled_child`'s identical push,
-                                    // one phase earlier, for the identical reason.
-                                    window.with_instance_slot(id, |window| {
-                                        child.request_layout(window, cx)
-                                    })
+                                    child.request_layout(window, cx)
                                 }
                             })
                             .collect::<SmallVec<_>>();
 
-                        window.request_layout_or_reuse(
-                            diff_key.as_deref(),
-                            style,
-                            child_layout_ids.iter().copied(),
-                            cx,
-                        )
+                        window.request_layout(style, child_layout_ids.iter().copied(), cx)
                     })
                 },
             )
         };
 
-        let layout_id = window.with_image_cache(image_cache, |window| match layer_key {
-            Some(key) => window.with_layout_layer(key, request),
-            None => request(window),
-        });
+        let layout_id = window.with_image_cache(image_cache, request);
 
         (
             layout_id,
@@ -2257,7 +2193,7 @@ impl Element for Div {
 /// static-shaped tree still surfaces at every ancestor that has to decide
 /// whether it can skip its own `prepaint`/`paint`.
 ///
-/// A fix for a real bug (found while designing #93): the previous version of
+/// A fix for a real bug: the previous version of
 /// this key recorded only `Option<ElementId>` per slot — identity and type,
 /// never content. A `Div` with no id and static style, wrapping a `Text`
 /// child whose *content* changed, compared equal against last frame and
@@ -2593,7 +2529,6 @@ fn prepaint_reconciled_child(
             bounds,
             content_mask,
             accessed_entities,
-            layout: child_layout_id,
         }
     })
 }
@@ -2633,7 +2568,6 @@ fn paint_reconciled_child(
             bounds,
             content_mask,
             accessed_entities,
-            layout,
         } => {
             let paint_start = window.paint_index();
             let items_start = window.captured_len();
@@ -2657,7 +2591,6 @@ fn paint_reconciled_child(
                         content_mask,
                         items,
                         accessed_entities,
-                        layout,
                     },
                 );
             }
