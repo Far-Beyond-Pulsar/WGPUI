@@ -11596,6 +11596,202 @@ mod test {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum AnimationCase {
+        Visible,
+        DisplayNone,
+        Invisible,
+        OffScreen,
+        /// Starts outside the window and is moved by its own animator.
+        MovingOffScreen,
+        Finished,
+    }
+
+    struct Animated {
+        case: AnimationCase,
+        cycle: std::time::Duration,
+        renders: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl crate::Render for Animated {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> impl crate::IntoElement {
+            use crate::AnimationExt as _;
+            self.renders.set(self.renders.get() + 1);
+
+            let case = self.case;
+            let mut animation = crate::Animation::new(self.cycle);
+            if case != AnimationCase::Finished {
+                animation = animation.repeat();
+            }
+            let top = match case {
+                AnimationCase::OffScreen | AnimationCase::MovingOffScreen => px(2000.),
+                _ => px(10.),
+            };
+            let mut holder = crate::div().absolute().top(top).left(px(10.));
+            if case == AnimationCase::DisplayNone {
+                holder = holder.hidden();
+            }
+            if case == AnimationCase::Invisible {
+                holder = holder.invisible();
+            }
+            crate::div()
+                .size_full()
+                .overflow_hidden()
+                .child(holder.child(crate::div().size(px(20.)).with_animation(
+                    "animated",
+                    animation,
+                    move |this, delta| {
+                        if case == AnimationCase::MovingOffScreen {
+                            this.ml(px(delta * 100.))
+                        } else {
+                            this.opacity(delta)
+                        }
+                    },
+                )))
+        }
+    }
+
+    /// Open a window with one animation. Returns it with its view's render count.
+    fn animated_window(
+        cx: &mut TestAppContext,
+        case: AnimationCase,
+        cycle: std::time::Duration,
+    ) -> (crate::AnyWindowHandle, std::rc::Rc<std::cell::Cell<usize>>) {
+        let renders = std::rc::Rc::new(std::cell::Cell::new(0));
+        let window = cx.open_window(size(px(800.), px(600.)), {
+            let renders = renders.clone();
+            move |_, _| Animated {
+                case,
+                cycle,
+                renders,
+            }
+        });
+        cx.run_until_parked();
+        (window.into(), renders)
+    }
+
+    /// Draws caused by five pumped animation frames.
+    fn animation_draws(
+        cx: &mut TestAppContext,
+        window: crate::AnyWindowHandle,
+        renders: &std::cell::Cell<usize>,
+    ) -> usize {
+        let before = renders.get();
+        for _ in 0..5 {
+            pump_next_frame_callbacks(cx, window);
+        }
+        renders.get() - before
+    }
+
+    #[gpui::test]
+    fn a_visible_animation_draws_every_frame(cx: &mut TestAppContext) {
+        let cycle = std::time::Duration::from_secs(60);
+        let (window, renders) = animated_window(cx, AnimationCase::Visible, cycle);
+        assert_eq!(animation_draws(cx, window, &renders), 5);
+    }
+
+    #[gpui::test]
+    fn a_hidden_animation_requests_no_frame(cx: &mut TestAppContext) {
+        let cycle = std::time::Duration::from_secs(60);
+        for case in [AnimationCase::DisplayNone, AnimationCase::Invisible] {
+            let (window, renders) = animated_window(cx, case, cycle);
+            assert_eq!(animation_draws(cx, window, &renders), 0);
+        }
+    }
+
+    #[gpui::test]
+    fn a_finished_animation_requests_no_frame(cx: &mut TestAppContext) {
+        let cycle = std::time::Duration::from_millis(20);
+        let (window, renders) = animated_window(cx, AnimationCase::Finished, cycle);
+        std::thread::sleep(cycle * 2);
+        // The frame already asked for draws the final value.
+        pump_next_frame_callbacks(cx, window);
+        assert_eq!(animation_draws(cx, window, &renders), 0);
+    }
+
+    #[gpui::test]
+    fn a_repeating_animation_off_screen_stops_after_a_still_cycle(cx: &mut TestAppContext) {
+        let cycle = std::time::Duration::from_millis(200);
+        let (window, renders) = animated_window(cx, AnimationCase::OffScreen, cycle);
+        std::thread::sleep(cycle * 2);
+        pump_next_frame_callbacks(cx, window);
+        assert_eq!(animation_draws(cx, window, &renders), 0);
+    }
+
+    #[gpui::test]
+    fn an_off_screen_animation_that_moves_keeps_running(cx: &mut TestAppContext) {
+        let cycle = std::time::Duration::from_millis(200);
+        let (window, renders) = animated_window(cx, AnimationCase::MovingOffScreen, cycle);
+        // A quarter cycle past a whole one, so the element is somewhere else.
+        std::thread::sleep(cycle + cycle / 4);
+        assert_eq!(animation_draws(cx, window, &renders), 5);
+    }
+
+    struct GifView {
+        image: std::sync::Arc<crate::RenderImage>,
+        top: crate::Pixels,
+        renders: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl crate::Render for GifView {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> impl crate::IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            crate::div().size_full().overflow_hidden().child(
+                crate::div().absolute().top(self.top).child(
+                    crate::img(self.image.clone())
+                        .id("gif")
+                        .size(px(20.)),
+                ),
+            )
+        }
+    }
+
+    /// An animated image wakes its view when a frame is due, not every frame,
+    /// and not at all while out of view.
+    #[gpui::test]
+    fn an_animated_image_wakes_only_when_its_next_frame_is_due(cx: &mut TestAppContext) {
+        let delay = std::time::Duration::from_secs(3600);
+        let frame = || {
+            image::Frame::from_parts(
+                image::RgbaImage::new(4, 4),
+                0,
+                0,
+                image::Delay::from_saturating_duration(delay),
+            )
+        };
+        let image = std::sync::Arc::new(crate::RenderImage::new(vec![frame(), frame()]));
+
+        for (top, wakes) in [(px(10.), 1), (px(2000.), 0)] {
+            let renders = std::rc::Rc::new(std::cell::Cell::new(0));
+            let window: crate::AnyWindowHandle = cx
+                .open_window(size(px(800.), px(600.)), {
+                    let (image, renders) = (image.clone(), renders.clone());
+                    move |_, _| GifView {
+                        image,
+                        top,
+                        renders,
+                    }
+                })
+                .into();
+            cx.run_until_parked();
+
+            assert_eq!(animation_draws(cx, window, &renders), 0);
+            let before = renders.get();
+            cx.executor()
+                .advance_clock(delay + std::time::Duration::from_secs(1));
+            cx.run_until_parked();
+            assert_eq!(renders.get() - before, wakes);
+        }
+    }
+
     /// A window-scope invalidation issued mid-draw used to be dropped by a
     /// `not_drawing()` guard. That is why the smooth-scroll drivers in
     /// `virtual_list`, `uniform_list` and `h_list` — all of which call
