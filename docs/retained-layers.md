@@ -1,7 +1,9 @@
 # Retained Rendering for wgpui
 
-Status: proposal. Supersedes the earlier eight-proposal performance plan and the
-first draft of this document.
+Status: the original design, kept for its reasoning. Retained layers
+(`src/layer.rs`) and the GPU slabs they draw from (`src/platform/cross/slab.rs`,
+`slab_gpu.rs`) are built. "Today" below means before them, so the code, not this
+document, says what a frame does now.
 
 wgpui is an immediate-mode renderer with a bolted-on view cache. This proposes
 converting it to a retained-mode renderer with an immediate-mode *API* — the

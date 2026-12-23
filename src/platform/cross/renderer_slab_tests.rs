@@ -11,7 +11,8 @@ use super::*;
 use crate::Bounds as SceneBounds;
 use crate::Size as SceneSize;
 use crate::{
-    ContentMask, Corners, DevicePixels, Edges, Hsla, Point, ScaledPixels, px, point,
+    AtlasTile, ContentMask, Corners, DevicePixels, Edges, Hsla, Point, Quad, ScaledPixels, px,
+    point,
 };
 use crate::platform::cross::render_context::{WgpuContext, WgpuOptions};
 use crate::scene::{PolychromeSprite, SceneBatch, SlabRun};
@@ -196,7 +197,6 @@ fn headless_harness() -> Option<PixelHarness> {
     let pipelines = WgpuPipelines::new(
         context.as_ref(),
         &surface_configuration,
-        0,
         &globals_buffer,
         &color_adjustments_buffer,
     );

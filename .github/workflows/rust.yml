@@ -8,11 +8,40 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   build:
 
     runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install Linux dependencies
+      # The Vulkan driver draws on the CPU, so the tests that compare pixels run
+      # instead of skipping for want of a GPU.
+      run: |
+        sudo apt-get update
+        sudo apt-get install --yes \
+          libfontconfig-dev \
+          libwayland-dev \
+          libx11-xcb-dev \
+          libxkbcommon-x11-dev \
+          mesa-vulkan-drivers
+    - name: Build
+      run: cargo build --verbose --locked
+    - name: Run tests
+      run: cargo test --verbose --locked -- --test-threads=1
+
+  # What applications turn on: the code behind these features is not in the
+  # build above.
+  features:
+
+    runs-on: ubuntu-latest
+
+    env:
+      # The tests that draw many frames on the CPU take minutes without it.
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
 
     steps:
     - uses: actions/checkout@v4
@@ -23,8 +52,36 @@ jobs:
           libfontconfig-dev \
           libwayland-dev \
           libx11-xcb-dev \
-          libxkbcommon-x11-dev
-    - name: Build
-      run: cargo build --verbose --locked
+          libxkbcommon-x11-dev \
+          mesa-vulkan-drivers
+    - name: Clippy
+      run: cargo clippy --lib --locked --features inspector,flamegraph,test-support
     - name: Run tests
-      run: cargo test --verbose --locked -- --test-threads=1
+      run: cargo test --lib --locked --features inspector,flamegraph,test-support -- --test-threads=1
+
+  platforms:
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - os: windows-latest
+          arguments: --features inspector,flamegraph
+        - os: macos-latest
+          arguments: --features inspector,flamegraph
+        - os: ubuntu-latest
+          arguments: --no-default-features --target wasm32-unknown-unknown
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+    - uses: actions/checkout@v4
+    - name: Check
+      run: cargo check --lib --locked ${{ matrix.arguments }}
+    - name: Run tests
+      # Windows brings a Direct3D driver that draws on the CPU, and it is where
+      # the threaded compositor runs.
+      if: matrix.os == 'windows-latest'
+      env:
+        CARGO_PROFILE_DEV_OPT_LEVEL: 1
+      run: cargo test --lib --locked --features inspector,flamegraph,test-support -- --test-threads=1

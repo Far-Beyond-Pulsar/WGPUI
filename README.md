@@ -497,7 +497,7 @@ The `test-support` feature provides `TestAppContext`, a headless context for uni
 
 ```toml
 [dev-dependencies]
-gpui = { git = "https://github.com/gpui-ce/wgpui", features = ["test-support"] }
+gpui-ce = { git = "https://github.com/Far-Beyond-Pulsar/wgpui", features = ["test-support"] }
 ```
 
 ```rust

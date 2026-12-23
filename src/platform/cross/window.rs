@@ -12,6 +12,7 @@ use crate::{
     ResizeEdge, Size, WgpuSurfaceHandle, WindowAppearance, WindowBackgroundAppearance,
     WindowBounds,
 };
+use anyhow::Context as _;
 use std::{
     cell::{Cell, OnceCell, RefCell},
     sync::Arc,
@@ -131,7 +132,7 @@ impl CrossWindow {
             wgpu_context: RefCell::new(wgpu_context.clone()),
             compositor,
             compositor_key,
-            sprite_atlas: Arc::new(WgpuAtlas::new(wgpu_context.clone())),
+            sprite_atlas: Arc::new(WgpuAtlas::new(wgpu_context)),
             event_loop_proxy,
             state: CrossWindowState::default(),
             force_next_draw: Cell::new(false),
@@ -149,9 +150,9 @@ impl CrossWindow {
         let window = self.window().clone();
         let atlas = self.0.sprite_atlas.clone();
         if self.0.compositor.is_threaded() {
-            WgpuRenderer::new_unconfigured(context, window, atlas, width, height, 4)
+            WgpuRenderer::new_unconfigured(context, window, atlas, width, height)
         } else {
-            WgpuRenderer::new(context, window, atlas, width, height, 4)
+            WgpuRenderer::new(context, window, atlas, width, height)
         }
     }
 
@@ -322,7 +323,7 @@ impl CrossWindow {
         }
     }
 
-    pub(crate) fn initialize(&self, winit_window: winit::window::Window) {
+    pub(crate) fn initialize(&self, winit_window: winit::window::Window) -> anyhow::Result<()> {
         let initial_size = winit_window.inner_size();
 
         #[cfg(target_os = "windows")]
@@ -368,9 +369,10 @@ impl CrossWindow {
                 Err(error) if context.is_lost() => {
                     log::error!("No renderer on the lost GPU device: {error:#}")
                 }
-                Err(error) => panic!("Failed to create renderer: {error:#}"),
+                Err(error) => return Err(error.context("no renderer for the window")),
             }
         }
+        Ok(())
     }
 
     /// Give the window's compositor target `renderer` (and its swapchain),

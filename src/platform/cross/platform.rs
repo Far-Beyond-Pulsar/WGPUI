@@ -1,15 +1,14 @@
 use crate::{
-    BackgroundExecutor, Capslock, DevicePixels, DummyKeyboardMapper, ExternalPaths, FileDropEvent,
+    BackgroundExecutor, Capslock, DummyKeyboardMapper, ExternalPaths, FileDropEvent,
     ForegroundExecutor, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent,
     MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform,
     PlatformInput, PlatformWindow as _, PriorityQueueReceiver, RunnableVariant, ScrollWheelEvent,
-    Size, WgpuOptions,
+    WgpuOptions,
     platform::cross::{
         compositor::Compositor,
         dispatcher::{CrossEvent, Dispatcher},
         keyboard::CrossKeyboardLayout,
         render_context::{ContextSlot, WgpuContext},
-        renderer::WgpuRenderer,
         text_system::CosmicTextSystem,
         window::{CrossWindow, ImeCompositionState},
     },
@@ -30,7 +29,7 @@ fn device_button_to_gpui(button: u32) -> Option<MouseButton> {
     }
 }
 use crate::time_ext::Instant;
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 #[cfg(not(target_family = "wasm"))]
 use arboard::Clipboard as ArboardClipboard;
 #[cfg(not(target_family = "wasm"))]
@@ -42,22 +41,13 @@ use collections::FxHashMap;
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
-    io::{Read, Write},
     path::PathBuf,
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+    sync::Arc,
 };
 
 #[cfg(not(target_family = "wasm"))]
-use std::{
-    fs::{self, OpenOptions},
-    net::{TcpListener, TcpStream},
-    thread,
-};
+use super::single_instance::SingleInstance;
 use winit::event_loop::ActiveEventLoop;
 
 /// The winit event loop and `AppState` for the callback currently running on
@@ -169,7 +159,7 @@ pub(crate) struct CrossPlatform {
     #[cfg(not(target_family = "wasm"))]
     clipboard: Option<ClipboardContext>,
     #[cfg(not(target_family = "wasm"))]
-    single_instance: RefCell<Option<SingleInstanceRuntime>>,
+    single_instance: RefCell<Option<SingleInstance>>,
     active_context: ActiveContext,
     /// Every window's renderer and swapchain (inline driver).
     compositor: Compositor,
@@ -291,13 +281,6 @@ struct AppState {
     compositor: Compositor,
 }
 
-#[cfg(not(target_family = "wasm"))]
-struct SingleInstanceRuntime {
-    lock_path: PathBuf,
-    stop: Arc<AtomicBool>,
-    listener_thread: Option<thread::JoinHandle<()>>,
-}
-
 struct ClickState {
     last_button: MouseButton,
     last_position: crate::Point<Pixels>,
@@ -342,7 +325,7 @@ impl CrossPlatform {
 
         let dispatcher = Arc::new(Dispatcher::new(main_tx, event_loop_proxy.clone()));
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
-        let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
+        let foreground_executor = ForegroundExecutor::new(dispatcher);
 
         let text_system = Arc::new(CosmicTextSystem::with_locale(locale));
         let compositor = if headless {
@@ -380,132 +363,22 @@ impl CrossPlatform {
             return Ok(());
         }
 
-        let lock_path = single_instance_lock_path(app_id);
-        match acquire_single_instance_lock(&lock_path, self.event_loop_proxy.clone()) {
-            Ok(runtime) => {
-                self.single_instance.borrow_mut().replace(runtime);
-                Ok(())
+        let proxy = self.event_loop_proxy.clone();
+        let instance = SingleInstance::acquire(app_id, move || {
+            if proxy
+                .send_event(CrossEvent::SingleInstanceActivated)
+                .is_err()
+            {
+                log::warn!("another instance was launched after the event loop ended");
             }
-            Err(err) => Err(err),
-        }
+        })?;
+        self.single_instance.borrow_mut().replace(instance);
+        Ok(())
     }
 
     #[cfg(target_family = "wasm")]
     fn enable_single_instance(&self, _app_id: &str) -> Result<()> {
         Err(anyhow::anyhow!("single instance not supported on WASM"))
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn single_instance_lock_path(app_id: &str) -> PathBuf {
-    let app_hash = seahash::hash(app_id.as_bytes());
-    std::env::temp_dir().join(format!("gpui-single-instance-{app_hash:016x}.lock"))
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn acquire_single_instance_lock(
-    lock_path: &PathBuf,
-    event_loop_proxy: winit::event_loop::EventLoopProxy<
-        crate::platform::cross::dispatcher::CrossEvent,
-    >,
-) -> Result<SingleInstanceRuntime> {
-    let mut retried = false;
-
-    loop {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(lock_path)
-        {
-            Ok(mut lock_file) => {
-                let listener = TcpListener::bind(("127.0.0.1", 0))?;
-                let port = listener.local_addr()?.port();
-                writeln!(lock_file, "{port}")?;
-
-                listener.set_nonblocking(true)?;
-                let stop = Arc::new(AtomicBool::new(false));
-                let thread_stop = stop.clone();
-                let thread_proxy = event_loop_proxy.clone();
-                let thread_lock_path = lock_path.clone();
-                let listener_thread = thread::spawn(move || {
-                    while !thread_stop.load(Ordering::SeqCst) {
-                        match listener.accept() {
-                            Ok((mut stream, _)) => {
-                                let mut buffer = [0u8; 16];
-                                let _ = stream.read(&mut buffer);
-                                let _ = thread_proxy.send_event(
-                                    crate::platform::cross::dispatcher::CrossEvent::SingleInstanceActivated,
-                                );
-                            }
-                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                                thread::sleep(Duration::from_millis(50));
-                            }
-                            Err(err) => {
-                                log::error!(
-                                    "single-instance listener stopped for {:?}: {err:?}",
-                                    thread_lock_path
-                                );
-                                break;
-                            }
-                        }
-                    }
-                });
-
-                return Ok(SingleInstanceRuntime {
-                    lock_path: lock_path.clone(),
-                    stop,
-                    listener_thread: Some(listener_thread),
-                });
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                match notify_existing_single_instance(lock_path) {
-                    Ok(()) => return Err(anyhow::anyhow!("another instance is already running")),
-                    Err(notify_err) if !retried => {
-                        retried = true;
-                        if let Err(remove_err) = fs::remove_file(lock_path) {
-                            log::warn!(
-                                "failed to remove stale single-instance lock {:?}: {remove_err:?}",
-                                lock_path
-                            );
-                            return Err(anyhow::anyhow!("another instance is already running"));
-                        }
-                        log::warn!(
-                            "recovering stale single-instance lock {:?}: {notify_err:?}",
-                            lock_path
-                        );
-                        continue;
-                    }
-                    Err(notify_err) => {
-                        return Err(anyhow::anyhow!(
-                            "failed to contact running instance for {:?}: {notify_err:?}",
-                            lock_path
-                        ));
-                    }
-                }
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn notify_existing_single_instance(lock_path: &PathBuf) -> Result<()> {
-    let port_text = fs::read_to_string(lock_path)?;
-    let port: u16 = port_text.trim().parse()?;
-    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
-    stream.write_all(b"activate")?;
-    stream.flush()?;
-    Ok(())
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl Drop for SingleInstanceRuntime {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(listener_thread) = self.listener_thread.take() {
-            let _ = listener_thread.join();
-        }
-        let _ = fs::remove_file(&self.lock_path);
     }
 }
 
@@ -619,7 +492,12 @@ impl Platform for CrossPlatform {
 
         let mut command = std::process::Command::new(&binary_path);
         command.args(std::env::args_os().skip(1));
-        if let Err(err) = command.spawn() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "nothing is left to block: the app quits right after"
+        )]
+        let spawned = command.spawn();
+        if let Err(err) = spawned {
             log::error!("failed to restart app with executable {binary_path:?}: {err:?}");
             return;
         }
@@ -709,12 +587,12 @@ impl Platform for CrossPlatform {
         let window = CrossWindow::new(
             self.wgpu_context
                 .get()
-                .expect("WgpuContext not initialized"),
+                .context("no graphics device to draw a window with")?,
             self.event_loop_proxy.clone(),
             self.compositor.clone(),
         );
 
-        let success = with_active_context(&self.active_context, |event_loop, app_state| {
+        with_active_context(&self.active_context, |event_loop, app_state| -> Result<()> {
             let bounds = options.bounds;
             let use_client_decorations = matches!(
                 options.window_decorations,
@@ -816,7 +694,7 @@ impl Platform for CrossPlatform {
 
             let winit_window = event_loop
                 .create_window(attributes)
-                .expect("Failed to create window");
+                .context("the system refused to create a window")?;
             #[cfg(target_os = "macos")]
             configure_live_resize_view(&winit_window);
             let window_id = winit_window.id();
@@ -825,7 +703,7 @@ impl Platform for CrossPlatform {
             window.0.accessibility.replace(Some(accesskit_winit::Adapter::with_event_loop_proxy(
                 event_loop, &winit_window, self.event_loop_proxy.clone(),
             )));
-            window.initialize(winit_window);
+            window.initialize(winit_window)?;
             app_state.windows.insert(window_id, window.clone());
             app_state.window_handles.insert(window_id, handle);
             if background_windows() && !offscreen_windows() {
@@ -843,12 +721,9 @@ impl Platform for CrossPlatform {
                 window.window().focus_window();
             }
             window.window().request_redraw();
+            Ok(())
         })
-        .is_some();
-
-        if !success {
-            anyhow::bail!("open_window called outside of main thread event loop");
-        }
+        .context("open_window called outside of main thread event loop")??;
 
         Ok(Box::new(window))
     }
@@ -2025,7 +1900,7 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
 
                     let result = match window.0.state.callbacks.on_input.take() {
                         Some(mut cb) => {
-                            let result = cb(platform_event.clone());
+                            let result = cb(platform_event);
                             window.0.state.callbacks.on_input.set(Some(cb));
                             result
                         }
@@ -2764,7 +2639,7 @@ fn winit_key_to_keystroke(
                     && !modifiers.alt
                 {
                     if modifiers.shift {
-                        Some(ch.to_uppercase().to_string())
+                        Some(ch.to_uppercase())
                     } else {
                         Some(ch.to_string())
                     }

@@ -26,7 +26,7 @@ fn main() {
     env_logger::init();
     Application::new().run(|cx: &mut App| {
         let gif_path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/image/black-cat-typing.gif");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/legacy/image/black-cat-typing.gif");
 
         cx.open_window(
             WindowOptions {
