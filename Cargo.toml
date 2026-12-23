@@ -103,6 +103,7 @@ wasm-bindgen-futures = { version = "0.4", optional = true }
 getrandom = { version = "0.4", features = ["wasm_js"] }
 winit = "0.30.12"
 wgpu = { version = "31", default-features = false, features = [
+    "std",
     "web",
     "webgpu",
     "wgsl",
