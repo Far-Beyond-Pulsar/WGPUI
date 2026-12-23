@@ -105,3 +105,24 @@ fn a_backdrop_blur_inside_a_blurred_element_blurs_that_element(cx: &mut TestAppC
     assert!(is_mixed(behind), "the group's own content is sharp: {behind:?}");
     assert_eq!(after, BLUE, "content after the inner blur left the group");
 }
+
+/// Draw orders are shared by content that does not overlap, so what follows a
+/// group must not get one that lies inside it.
+#[gpui::test]
+fn content_beside_an_earlier_blurred_element_stays_out_of_it(cx: &mut TestAppContext) {
+    let scene = |root: Div| {
+        root.child(square(200., 10., 40.).bg(crate::rgb(0x00ff00)).blur(px(2.)))
+            .child(
+                square(120., 100., 80.)
+                    .bg(crate::rgb(0x00ff00))
+                    .child(square(10., 10., 60.).bg(crate::rgb(0xff0000)))
+                    .child(square(20., 20., 40.).bg(crate::rgb(0x0000ff))),
+            )
+    };
+    let Some([outer, middle, top]) =
+        colors(cx, scene, [(125., 105.), (135., 115.), (160., 140.)])
+    else {
+        return;
+    };
+    assert_eq!([outer, middle, top], [[0, 255, 0], RED, BLUE]);
+}
