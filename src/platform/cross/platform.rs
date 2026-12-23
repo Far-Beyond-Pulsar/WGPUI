@@ -1624,41 +1624,23 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
         #[cfg(not(target_family = "wasm"))]
         self.recover_lost_device();
 
-        // Cap the idle poll rate (measured: this loop, unthrottled, drove
-        // `request_redraw()` — and therefore `RedrawRequested` and the whole
-        // draw/present path — at 15,000-30,000Hz while genuinely idle,
-        // pinning a full CPU core for no visual benefit; see
-        // docs/scroll-free-by-default.md §0.-1).
+        // Sleep until an event arrives, unless a window wants a frame. Anything
+        // that could make one want it ran on this thread, inside an event, so
+        // asking here misses nothing.
         //
-        // Setting `ControlFlow::WaitUntil` here is NOT sufficient on its own:
-        // `request_redraw()` wakes the event loop immediately regardless of
-        // the `ControlFlow` value, since a pending redraw is itself an event
-        // — so unconditionally calling it below, as this loop used to,
-        // re-arms itself every single iteration no matter what `ControlFlow`
-        // says afterward. The actual bound has to be on *how often we call
-        // `request_redraw()` at all*, tracked per window in
-        // `last_idle_redraw_requested_at`.
-        //
-        // Input and resize handlers (`window_event`, `WindowEvent::Resized`)
-        // call `request_redraw()` directly, outside this loop, and are
-        // unaffected — they still respond immediately. This only bounds the
-        // idle keep-alive tick (the "present for 1s after last input" grace
-        // window in `window.rs`'s `on_request_frame`), which was riding this
-        // loop at event-loop rate instead of a sane one. Coalescing multiple
-        // `about_to_wait` iterations between actual redraw requests also
-        // means multiple raw `WM_SIZE` messages arriving inside one idle
-        // window now share one relayout instead of one each, since
-        // `Window::bounds_changed`'s dirty flag is idempotent and only the
-        // next *actual* redraw consumes it — see the same doc section for
-        // the measured 11-relayouts-per-resize-gesture finding this also
-        // closes.
+        // `request_redraw()` is itself an event: it wakes the loop whatever
+        // `ControlFlow` says. What bounds a window that wants every frame is
+        // how often it is asked to redraw (`last_redraw_requested_at`), which
+        // also folds a burst of resize events into one relayout.
         let now = Instant::now();
-        let mut next_wake = now + IDLE_POLL_INTERVAL;
+        let mut next_wake = now + IDLE_WAKE_INTERVAL;
         #[cfg(target_os = "windows")]
         if !self.hovered_external_paths.is_empty()
             && let Some(window_id) = self.hovered_window_id.get()
             && let Some(window) = self.windows.get(&window_id)
         {
+            // Windows sends no move during a drag from outside: ask for it.
+            next_wake = next_wake.min(now + FRAME_POLL_INTERVAL);
             let previous_position = window.0.state.mouse_position.get();
             let position = window.external_drag_position();
             if position != previous_position {
@@ -1675,24 +1657,28 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
         #[cfg(target_os = "windows")]
         for window in self.windows.values() {
             window.dispatch_touchpad(self.current_modifiers);
+            if window.touchpad_active() {
+                next_wake = next_wake.min(now + FRAME_POLL_INTERVAL);
+            }
         }
 
         for window in self.windows.values() {
-            let due = window
-                .0
-                .state
-                .last_idle_redraw_requested_at
+            if !window.wants_frame() {
+                continue;
+            }
+            let last_requested_at = &window.0.state.last_redraw_requested_at;
+            let due_at = last_requested_at
                 .get()
-                .is_none_or(|last| now.duration_since(last) >= IDLE_POLL_INTERVAL);
-            if due {
-                window.0.state.last_idle_redraw_requested_at.set(Some(now));
+                .map_or(now, |last| last + FRAME_POLL_INTERVAL);
+            if due_at <= now {
+                last_requested_at.set(Some(now));
+                next_wake = next_wake.min(now + FRAME_POLL_INTERVAL);
                 // Suspected hidden cost: `about_to_wait` totalled ~20% of the UI
                 // thread with no children, and this OS call is the only real work.
                 wgpui_scope!("Main: about_to_wait request_redraw (OS call)");
                 window.window().request_redraw();
             } else {
-                let last = window.0.state.last_idle_redraw_requested_at.get().unwrap();
-                next_wake = next_wake.min(last + IDLE_POLL_INTERVAL);
+                next_wake = next_wake.min(due_at);
             }
         }
 
@@ -1930,7 +1916,7 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                     // Disable IME immediately on OS focus loss. Enabling is
                     // synchronized after a completed frame, once we know a
                     // focused text input handler is actually installed.
-                    window.window().set_ime_allowed(false);
+                    window.set_ime_allowed(false);
                 }
                 if active {
                     self.active_window_id.set(Some(window_id));
@@ -2003,7 +1989,6 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                     |cb| {
                         cb(crate::RequestFrameOptions {
                             force_render,
-                            require_presentation: true,
                             frame_credit,
                         });
                     },
@@ -2307,12 +2292,13 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
 const DOUBLE_CLICK_THRESHOLD_MS: u128 = 500;
 const DOUBLE_CLICK_DISTANCE: f32 = 5.0;
 
-/// Ceiling on how often `about_to_wait` re-arms itself while idle (see the
-/// call site in `about_to_wait`). 4ms = 250Hz, comfortably above any current
-/// display's refresh rate, so no platform is ever kept waiting for a frame it
-/// could show — this only removes the tens-of-thousands-of-Hz spin that
-/// `ControlFlow::Poll` produced with nothing to show.
-const IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(4);
+/// How often a window that keeps wanting frames is asked to redraw. 250 Hz is
+/// above the refresh rate of nearly every display, so no window waits for a
+/// frame it could show.
+const FRAME_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(4);
+/// How long the event loop sleeps when nothing happens. Another thread losing
+/// the GPU device sends no event, so `recover_lost_device` has to look.
+const IDLE_WAKE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 /// How often a replacement for a lost GPU device is tried.
 #[cfg(not(target_family = "wasm"))]
 const DEVICE_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);

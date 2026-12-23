@@ -237,6 +237,11 @@ impl Touchpad {
         }
     }
 
+    /// Whether a gesture or its coast is running.
+    pub(crate) fn is_active(&self) -> bool {
+        self.hook.gesture.active.get()
+    }
+
     /// Advance a running gesture and take the steps it produced. Does nothing
     /// while the touchpad is idle.
     pub(crate) fn poll(&self) -> Vec<TouchpadStep> {

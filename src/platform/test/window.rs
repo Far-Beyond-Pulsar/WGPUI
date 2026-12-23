@@ -30,6 +30,7 @@ pub(crate) struct TestWindowState {
     hover_status_change_callback: Option<Box<dyn FnMut(bool)>>,
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     moved_callback: Option<Box<dyn FnMut()>>,
+    frame_wanted_callback: Option<Box<dyn FnMut() -> bool>>,
     input_handler: Option<PlatformInputHandler>,
     is_fullscreen: bool,
     /// The GPU device `create_wgpu_surface` makes surfaces on, once a test
@@ -74,6 +75,7 @@ impl TestWindow {
             edited: false,
             should_close_handler: None,
             hit_test_window_control_callback: None,
+            frame_wanted_callback: None,
             input_callback: None,
             active_status_change_callback: None,
             hover_status_change_callback: None,
@@ -105,6 +107,15 @@ impl TestWindow {
         drop(lock);
         callback(active);
         self.0.lock().active_status_change_callback = Some(callback);
+    }
+
+    /// What a platform's event loop asks before it sleeps.
+    pub(crate) fn frame_wanted(&self) -> bool {
+        self.0
+            .lock()
+            .frame_wanted_callback
+            .as_mut()
+            .is_some_and(|callback| callback())
     }
 
     pub fn simulate_input(&mut self, event: PlatformInput) -> bool {
@@ -244,6 +255,10 @@ impl PlatformWindow for TestWindow {
 
     fn on_request_frame(&self, _callback: Box<dyn FnMut(RequestFrameOptions)>) {}
 
+    fn on_frame_wanted(&self, callback: Box<dyn FnMut() -> bool>) {
+        self.0.lock().frame_wanted_callback = Some(callback);
+    }
+
     fn on_input(&self, callback: Box<dyn FnMut(crate::PlatformInput) -> DispatchEventResult>) {
         self.0.lock().input_callback = Some(callback)
     }
@@ -278,10 +293,6 @@ impl PlatformWindow for TestWindow {
 
     fn submit_frame(&self, packet: crate::frame_packet::FramePacket) {
         packet.retire();
-    }
-
-    fn present_framebuffer_only(&self) {
-        // Test harness doesn't have a real GPU framebuffer; noop is acceptable.
     }
 
     fn sprite_atlas(&self) -> sync::Arc<dyn crate::PlatformAtlas> {

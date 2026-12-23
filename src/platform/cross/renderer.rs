@@ -5474,10 +5474,6 @@ impl WgpuRenderer {
         log::trace!("Renderer::draw: frame complete");
     }
 
-    /// A no-op: the UI's keep-alive present after input with nothing to draw.
-    /// Deleted with the UI-side keep-alive (`UI_COMPOSITOR_DESIGN.md`, step 6).
-    pub fn present_framebuffer_only(&self) {}
-
     /// Follow the process-wide "uncapped presentation" switch (see
     /// `render_stats::set_uncapped_presentation`): swap vsync `Fifo` for the best
     /// non-vsync mode the surface supports while a profiling recording has the

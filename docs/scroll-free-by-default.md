@@ -45,7 +45,7 @@ harness this session didn't have time to build.
 `.layer()` (no key), which is exactly as safe as the existing "safe default"
 `.layer()` already documented for manual use — it re-renders on every notify,
 same as unlayered content, so it makes no dependency claim on the caller's
-behalf. Real win (instance reconciliation, persistent layout, local
+behalf. Real win (instance reconciliation, local
 ordering for the subtree), zero new correctness risk. The texture-retained
 overscroll buffer — the part that makes a scroll *tick* cost nothing — still
 requires the caller's explicit `.layer_keyed(..)` + `.layer_with_policy(..)`,
@@ -301,7 +301,7 @@ the code, not the plan:
 | 4 (layers) | shipped | `WGPUI_LAYERS` defaults on ([layer.rs:429](../src/layer.rs)) |
 | 6 (layer-tier occlusion) | shipped | `occlusion.rs` present, default enabled |
 | 7 (instances/`diff_key`) | shipped, `Div`/text/`Svg` only | `WGPUI_INSTANCES` defaults on ([instance.rs:178](../src/instance.rs)); `Img`/`StyledText` explicitly not migrated |
-| 8 (persistent Taffy) | shipped | `WGPUI_PERSISTENT_LAYOUT` defaults on ([taffy.rs:66](../src/taffy.rs)) |
+| 8 (persistent Taffy) | shipped, since removed | It never reused a node and its fingerprints cost up to two thirds of a frame's layout time; see `instance.rs` |
 | 9 (per-layer slabs) | shipped | referenced live in `perf_ab_tests.rs`'s `WGPUI_SLABS` knob |
 | 11 (texture-retained + overscroll buffers) | shipped | `WGPUI_LAYERS_RASTERIZE` defaults on; `scroll_buffer.rs` is real and tested |
 | 12 (delete old cache) | **not started** | `AnyView::cached`'s replay path, `invalid_reuse_range`, `PrepaintStateIndex`/`PaintIndex`, `Scene::replay` are all still live and still load-bearing — `Layer::paint_range` itself routes through the old replay path today ([layer.rs:34-36](../src/layer.rs)) |
