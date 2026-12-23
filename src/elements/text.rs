@@ -431,14 +431,14 @@ impl TextLayout {
                 }
                 crate::render_stats::count("text: measure reshaped");
 
-                let mut line_wrapper = cx.text_system().line_wrapper(
-                    text_style.font(),
-                    font_size,
-                    text_style.letter_spacing,
-                );
                 let (text, runs) = if let Some(truncate_width) = truncate_width {
                     let _truncate_scope =
                         crate::render_stats::scope_stats_only("text: truncate_line");
+                    let mut line_wrapper = cx.text_system().line_wrapper(
+                        text_style.font(),
+                        font_size,
+                        text_style.letter_spacing,
+                    );
                     line_wrapper.truncate_line(
                         text.clone(),
                         truncate_width,
@@ -868,20 +868,20 @@ impl Element for InteractiveText {
                                     }
 
                                     mouse_down.take();
-                                    window.refresh();
+                                    cx.notify(current_view);
                                 }
                             },
                         );
                     } else {
                         let hitbox = hitbox.clone();
-                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                             if phase == DispatchPhase::Bubble
                                 && hitbox.is_hovered(window)
                                 && let Ok(mouse_down_index) =
                                     text_layout.index_for_position(event.position)
                             {
                                 mouse_down.set(Some(mouse_down_index));
-                                window.refresh();
+                                cx.notify(current_view);
                             }
                         });
                     }

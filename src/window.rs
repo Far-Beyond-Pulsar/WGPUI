@@ -41,7 +41,7 @@ use futures::FutureExt;
 use futures::channel::oneshot;
 use itertools::FoldWhile::{Continue, Done};
 use itertools::Itertools;
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use raw_window_handle::{HandleError, HasDisplayHandle, HasWindowHandle};
 use refineable::Refineable;
 use slotmap::SlotMap;
@@ -60,7 +60,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Weak,
-        atomic::{AtomicUsize, Ordering, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering, Ordering::SeqCst},
     },
     time::Duration,
 };
@@ -1033,7 +1033,45 @@ impl<'app> ArenaClearNeeded<'app> {
     }
 }
 
-pub(crate) type FocusMap = RwLock<SlotMap<FocusId, FocusRef>>;
+#[derive(Default)]
+pub(crate) struct FocusMap {
+    refs: RwLock<SlotMap<FocusId, FocusRef>>,
+    /// Set when the last handle to a focus is dropped, so that the app only
+    /// searches for released ones when there are some.
+    any_released: AtomicBool,
+}
+
+impl FocusMap {
+    fn read(&self) -> RwLockReadGuard<'_, SlotMap<FocusId, FocusRef>> {
+        self.refs.read()
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, SlotMap<FocusId, FocusRef>> {
+        self.refs.write()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.read().len()
+    }
+
+    /// Remove every focus whose last handle was dropped.
+    pub(crate) fn take_released(&self) -> Vec<FocusId> {
+        if !self.any_released.swap(false, SeqCst) {
+            return Vec::new();
+        }
+        let mut released = Vec::new();
+        self.write().retain(|id, focus| {
+            let is_released = focus.ref_count.load(SeqCst) == 0;
+            if is_released {
+                released.push(id);
+            }
+            !is_released
+        });
+        released
+    }
+}
+
 pub(crate) struct FocusRef {
     pub(crate) ref_count: AtomicUsize,
     pub(crate) tab_index: isize,
@@ -1199,12 +1237,11 @@ impl Eq for FocusHandle {}
 
 impl Drop for FocusHandle {
     fn drop(&mut self) {
-        self.handles
-            .read()
-            .get(self.id)
-            .unwrap()
-            .ref_count
-            .fetch_sub(1, SeqCst);
+        let handles = self.handles.read();
+        let focus = handles.get(self.id).unwrap();
+        if focus.ref_count.fetch_sub(1, SeqCst) == 1 {
+            self.handles.any_released.store(true, SeqCst);
+        }
     }
 }
 
@@ -1274,15 +1311,22 @@ pub(crate) type AnyMouseListener =
 /// The type name string is the same across compilation units, so the hash is consistent
 /// between the main binary and plugin DLLs.
 pub(crate) fn type_name_hash<T: 'static>() -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = collections::FxHasher::default();
     std::any::type_name::<T>().hash(&mut hasher);
     hasher.finish()
+}
+
+/// Whether `GPUI_DEBUG_MOUSE` asks for mouse events to be printed.
+pub(crate) fn debug_mouse() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("GPUI_DEBUG_MOUSE").is_some());
+    *ENABLED
 }
 
 /// Cross-DLL discriminator for actions, computed from the action name (e.g. "editor::SaveCurrentFile").
 /// Action names are defined in source and are consistent across compilation units.
 pub(crate) fn action_name_hash<T: crate::Action>() -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = collections::FxHasher::default();
     T::name_for_type().hash(&mut hasher);
     hasher.finish()
 }
@@ -1298,7 +1342,7 @@ pub(crate) fn action_name_hash<T: crate::Action>() -> u64 {
 /// plugin's own keybindings fire. `Action::name()` is a plain per-instance trait method with no
 /// registry dependency, so hashing it directly works for host and plugin actions alike.
 fn action_instance_discriminator(action: &dyn Action) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = collections::FxHasher::default();
     action.name().hash(&mut hasher);
     hasher.finish()
 }
@@ -4048,7 +4092,7 @@ impl Window {
         });
     }
 
-    fn present(&self) {
+    pub(crate) fn present(&self) {
         wgpui_scope!("wgpui: present");
         #[cfg(feature = "flamegraph")]
         let _present_span = crate::enter_span(
@@ -6772,11 +6816,6 @@ impl Window {
             };
             let content_mask = self.content_mask().scale(scale_factor);
 
-            // Debug: Print glyph info
-            use std::sync::atomic::{AtomicU32, Ordering};
-            static GLYPH_COUNT: AtomicU32 = AtomicU32::new(0);
-            let count = GLYPH_COUNT.fetch_add(1, Ordering::Relaxed);
-
             self.next_frame.scene.insert_primitive(MonochromeSprite {
                 order: 0,
                 pad: 0,
@@ -7938,7 +7977,7 @@ impl Window {
                 // A press stops a coasting scroll, as it does on a phone.
                 self.scroll_fling = None;
                 self.scroll_gesture = ScrollGesture::default();
-                if std::env::var_os("GPUI_DEBUG_MOUSE").is_some() {
+                if debug_mouse() {
                     eprintln!(
                         "[WGPUI] dispatch MouseDown @ {:?} click_count={} first_mouse={} active={}",
                         mouse_down.position,
@@ -7954,7 +7993,7 @@ impl Window {
                 PlatformInput::MouseDown(mouse_down)
             }
             PlatformInput::MouseUp(mouse_up) => {
-                if std::env::var_os("GPUI_DEBUG_MOUSE").is_some() {
+                if debug_mouse() {
                     eprintln!(
                         "[WGPUI] dispatch MouseUp @ {:?} click_count={} active={}",
                         mouse_up.position,
@@ -8101,7 +8140,7 @@ impl Window {
             self.rendered_frame
                 .hit_test(self.mouse_position(), &self.layers)
         };
-        if std::env::var_os("GPUI_DEBUG_MOUSE").is_some() {
+        if debug_mouse() {
             eprintln!(
                 "[WGPUI] dispatch_mouse_event pos={:?} hit_ids={:?} listeners={} active={} hover={}",
                 self.mouse_position(),
@@ -16793,6 +16832,33 @@ mod display_only_frame_tests {
                 assert!(!test_window.frame_wanted());
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn dropping_the_last_handle_to_the_focus_blurs_the_window(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(800.), px(600.)), move |_, _| CountingView {
+            renders: Default::default(),
+        });
+        let mut focus = |handle: &crate::FocusHandle, cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, cx| handle.focus(window, cx))
+                .unwrap()
+        };
+        let handle = cx.update(|cx| cx.focus_handle());
+        focus(&handle, cx);
+        let weak = handle.downgrade();
+        let clone = handle.clone();
+        drop(handle);
+        cx.update(|_| {});
+        assert!(weak.upgrade().is_some());
+
+        drop(clone);
+        cx.update(|_| {});
+        assert!(weak.upgrade().is_none());
+        window
+            .update(cx, |_, window, cx| assert!(window.focused(cx).is_none()))
+            .unwrap();
+        assert_eq!(cx.update(|cx| cx.focus_handles.len()), 0);
     }
 
     /// `refresh_buffers` alone is answered by re-presenting the last scene: no

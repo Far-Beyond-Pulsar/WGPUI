@@ -323,7 +323,7 @@ impl Element for Img {
                 })
             });
 
-            let frame_index = state.as_ref().map(|state| state.frame_index).unwrap_or(0);
+            let mut frame_index = state.as_ref().map(|state| state.frame_index).unwrap_or(0);
 
             let layout_id = self.interactivity.request_layout(
                 global_id,
@@ -343,6 +343,13 @@ impl Element for Img {
                         Some(Ok(data)) => {
                             if let Some(state) = &mut state {
                                 let frame_count = data.frame_count();
+                                // The source may have changed to an image with
+                                // fewer frames.
+                                if frame_index >= frame_count {
+                                    frame_index = 0;
+                                    state.frame_index = 0;
+                                    state.last_frame_time = None;
+                                }
                                 if frame_count > 1 {
                                     let current_time = Instant::now();
                                     if let Some(last_frame_time) = state.last_frame_time {
@@ -766,6 +773,40 @@ impl Asset for ImageAssetLoader {
                     .map_err(Into::into)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Context, ParentElement as _, Render, TestAppContext, div};
+    use image::{Frame, RgbaImage};
+
+    struct Picture(Arc<RenderImage>);
+
+    impl Render for Picture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(img(self.0.clone()).id("picture"))
+        }
+    }
+
+    #[gpui::test]
+    fn an_animation_can_be_replaced_by_one_with_fewer_frames(cx: &mut TestAppContext) {
+        // The frames have no delay, so every draw shows the next one.
+        let animation = |frames| {
+            let frame = Frame::new(RgbaImage::new(1, 1));
+            Arc::new(RenderImage::new(vec![frame; frames]))
+        };
+        let window = cx.add_window(|_, _| Picture(animation(100)));
+        crate::AnyWindowHandle::from(window)
+            .update(cx, |_, window, cx| window.draw(cx).clear())
+            .unwrap();
+        window
+            .update(cx, |picture, _, cx| {
+                picture.0 = animation(1);
+                cx.notify();
+            })
+            .unwrap();
     }
 }
 

@@ -1512,7 +1512,7 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
         wgpui_scope!("Main: device_event");
         if let winit::event::DeviceEvent::Button { button, state } = event {
             if let Some(mouse_button) = device_button_to_gpui(button) {
-                if std::env::var_os("GPUI_DEBUG_MOUSE").is_some() {
+                if crate::window::debug_mouse() {
                     eprintln!(
                         "[WGPUI] DeviceEvent Button {} {:?} pressed_button={:?}",
                         button, state, self.pressed_button
@@ -2174,7 +2174,7 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                 let mouse_button = winit_mouse_button_to_gpui(button);
                 let modifiers = self.current_modifiers;
 
-                if std::env::var_os("GPUI_DEBUG_MOUSE").is_some() {
+                if crate::window::debug_mouse() {
                     eprintln!(
                         "[WGPUI] macOS MouseInput {:?} {:?} @ {:?} hovered={} pressed_button={:?}",
                         state,

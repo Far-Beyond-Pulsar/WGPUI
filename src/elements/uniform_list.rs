@@ -70,6 +70,7 @@ pub struct UniformList {
 
 /// Frame state used by the [UniformList].
 pub struct UniformListFrameState {
+    item_size: Size<Pixels>,
     buffer_mask: Option<ContentMask<Pixels>>,
     items: SmallVec<[AnyElement; 32]>,
     decorations: SmallVec<[AnyElement; 2]>,
@@ -314,6 +315,7 @@ impl Element for UniformList {
         (
             layout_id,
             UniformListFrameState {
+                item_size,
                 buffer_mask: None,
                 items: SmallVec::new(),
                 decorations: SmallVec::new(),
@@ -349,7 +351,7 @@ impl Element for UniformList {
             ListHorizontalSizingBehavior::Unconstrained
         );
 
-        let longest_item_size = self.measure_item(None, window, cx);
+        let longest_item_size = frame_state.item_size;
         let content_width = if can_scroll_horizontally {
             padded_bounds.size.width.max(longest_item_size.width)
         } else {
@@ -800,6 +802,36 @@ impl InteractiveElement for UniformList {
 #[cfg(test)]
 mod test {
     use crate::TestAppContext;
+
+    #[gpui::test]
+    fn the_item_to_measure_is_built_once_per_frame(cx: &mut TestAppContext) {
+        use crate::{Context, Window, div, prelude::*, px, uniform_list};
+        use std::{cell::RefCell, ops::Range, rc::Rc};
+
+        struct List(Rc<RefCell<Vec<Range<usize>>>>);
+
+        impl Render for List {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let requested = self.0.clone();
+                uniform_list("items", 100, move |range, _, _| {
+                    requested.borrow_mut().push(range.clone());
+                    range.map(|_| div().h(px(20.))).collect()
+                })
+                .h(px(200.))
+            }
+        }
+
+        let requested = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view({
+            let requested = requested.clone();
+            move |_, _| List(requested)
+        });
+        cx.update(|window, cx| {
+            requested.borrow_mut().clear();
+            window.draw(cx).clear();
+            assert_eq!(*requested.borrow(), [0..1, 0..10]);
+        });
+    }
 
     #[gpui::test]
     fn test_scroll_strategy_nearest(cx: &mut TestAppContext) {
