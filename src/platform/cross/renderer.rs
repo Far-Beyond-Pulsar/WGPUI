@@ -3971,9 +3971,6 @@ impl WgpuRenderer {
                         &self.context.quads_buffer,
                         data.len() as u64,
                         "Quads Buffer",
-                        wgpu::BufferUsages::VERTEX
-                            | wgpu::BufferUsages::COPY_DST
-                            | wgpu::BufferUsages::STORAGE,
                     );
                     self.context
                         .queue
@@ -3986,9 +3983,6 @@ impl WgpuRenderer {
                         &self.context.shadows_buffer,
                         data.len() as u64,
                         "Shadows Buffer",
-                        wgpu::BufferUsages::VERTEX
-                            | wgpu::BufferUsages::COPY_DST
-                            | wgpu::BufferUsages::STORAGE,
                     );
                     self.context
                         .queue
@@ -4001,7 +3995,6 @@ impl WgpuRenderer {
                         &self.context.backdrop_filters_buffer,
                         data.len() as u64,
                         "Backdrop Filters Buffer",
-                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                     );
                     self.context.queue.write_buffer(
                         &self.context.backdrop_filters_buffer.lock(),
@@ -4016,9 +4009,6 @@ impl WgpuRenderer {
                         &self.context.underlines_buffer,
                         data.len() as u64,
                         "Underlines Buffer",
-                        wgpu::BufferUsages::VERTEX
-                            | wgpu::BufferUsages::COPY_DST
-                            | wgpu::BufferUsages::STORAGE,
                     );
                     self.context.queue.write_buffer(
                         &self.context.underlines_buffer.lock(),
@@ -4033,9 +4023,6 @@ impl WgpuRenderer {
                         &self.context.mono_sprites_buffer,
                         data.len() as u64,
                         "Monosprites Buffer",
-                        wgpu::BufferUsages::VERTEX
-                            | wgpu::BufferUsages::COPY_DST
-                            | wgpu::BufferUsages::STORAGE,
                     );
                     self.context.queue.write_buffer(
                         &self.context.mono_sprites_buffer.lock(),
@@ -4050,9 +4037,6 @@ impl WgpuRenderer {
                         &self.context.poly_sprites_buffer,
                         data.len() as u64,
                         "Poly Sprites Buffer",
-                        wgpu::BufferUsages::VERTEX
-                            | wgpu::BufferUsages::COPY_DST
-                            | wgpu::BufferUsages::STORAGE,
                     );
                     self.context.queue.write_buffer(
                         &self.context.poly_sprites_buffer.lock(),
@@ -4085,7 +4069,6 @@ impl WgpuRenderer {
                         &self.context.paths_vertices_buffer,
                         data.len() as u64,
                         "Path Vertices Buffer",
-                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                     );
                     self.context.queue.write_buffer(
                         &self.context.paths_vertices_buffer.lock(),

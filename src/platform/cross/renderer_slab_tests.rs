@@ -340,13 +340,11 @@ impl PixelHarness {
                 bytemuck::cast_slice(&scene.polychrome_sprites),
             ),
         ];
-        let usage =
-            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE;
         for (buffer, data) in uploads {
             if data.is_empty() {
                 continue;
             }
-            ensure_buffer_size(&self.context.device, buffer, data.len() as u64, "harness", usage);
+            ensure_buffer_size(&self.context.device, buffer, data.len() as u64, "harness");
             self.context.queue.write_buffer(&buffer.lock(), 0, data);
         }
         let mut flat_path_vertices: Vec<GpuPathVertex> = Vec::new();
@@ -372,7 +370,6 @@ impl PixelHarness {
                 &self.context.paths_vertices_buffer,
                 data.len() as u64,
                 "harness paths",
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             );
             self.context
                 .queue
