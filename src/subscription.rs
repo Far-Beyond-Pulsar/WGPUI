@@ -92,6 +92,10 @@ where
         (subscription, move || active.set(true))
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.0.borrow().subscribers.is_empty()
+    }
+
     pub fn remove(
         &self,
         emitter: &EmitterKey,

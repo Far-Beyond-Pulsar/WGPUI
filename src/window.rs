@@ -1304,6 +1304,53 @@ pub struct DismissEvent;
 
 type FrameCallback = Box<dyn FnOnce(&mut Window, &mut App)>;
 
+/// The shortest time between two rounds of a window's change watches
+/// ([`Window::watch_for_changes`]).
+const WATCH_INTERVAL: Duration = Duration::from_millis(4);
+/// The time between two rounds while the UI thread has nothing to do: how late
+/// a change made on another thread, which wakes nothing here, can be seen.
+const QUIET_WATCH_INTERVAL: Duration = Duration::from_millis(100);
+
+/// A window's change watches and when they are due.
+#[derive(Clone)]
+struct ChangeWatches {
+    callbacks: SubscriberSet<(), AnyObserver>,
+    last_round: Rc<Cell<Option<Instant>>>,
+    /// The UI thread ran something since the last round.
+    ran_since: Rc<Cell<bool>>,
+}
+
+impl ChangeWatches {
+    fn new() -> Self {
+        Self {
+            callbacks: SubscriberSet::new(),
+            last_round: Default::default(),
+            ran_since: Default::default(),
+        }
+    }
+
+    /// How long until the next round, given that the UI thread `ran` something
+    /// since the last call.
+    fn due_in(&self, ran: bool, now: Instant) -> Duration {
+        self.ran_since.set(self.ran_since.get() || ran);
+        let interval = if self.ran_since.get() {
+            WATCH_INTERVAL
+        } else {
+            QUIET_WATCH_INTERVAL
+        };
+        match self.last_round.get() {
+            Some(last) => (last + interval).saturating_duration_since(now),
+            None => Duration::ZERO,
+        }
+    }
+
+    fn run(&self, now: Instant, window: &mut Window, cx: &mut App) {
+        self.last_round.set(Some(now));
+        self.ran_since.set(false);
+        self.callbacks.retain(&(), |callback| callback(window, cx));
+    }
+}
+
 pub(crate) type AnyMouseListener =
     Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static>;
 
@@ -1977,6 +2024,7 @@ pub struct Window {
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+    change_watches: ChangeWatches,
     pub(crate) dirty_views: FxHashSet<EntityId>,
     /// The entities notified since the last frame, as reported, before the
     /// dispatch-tree ancestor walk turns them into `dirty_views`.
@@ -2220,6 +2268,7 @@ impl Window {
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
+        let change_watches = ChangeWatches::new();
         let resizing_window = Rc::new(Cell::new(false));
 
         platform_window
@@ -2247,6 +2296,7 @@ impl Window {
             let invalidator = invalidator.clone();
             let needs_present = needs_present.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
+            let change_watches = change_watches.clone();
             move |request_frame_options| {
                 wgpui_scope!("wgpui: on_request_frame");
                 let next_frame_callbacks = next_frame_callbacks.take();
@@ -2267,6 +2317,14 @@ impl Window {
                                     || "wgpui: slow next-frame callback".to_string(),
                                 );
                             }
+                        })
+                        .log_err();
+                }
+                if !change_watches.callbacks.is_empty() {
+                    wgpui_scope!("wgpui: change watches");
+                    handle
+                        .update(&mut cx, |_, window, cx| {
+                            change_watches.run(Instant::now(), window, cx)
                         })
                         .log_err();
                 }
@@ -2370,6 +2428,25 @@ impl Window {
                     || !next_frame_callbacks.borrow().is_empty()
                     // `complete_frame` is what notices that a resize ended.
                     || resizing_window.get()
+            }
+        }));
+        platform_window.on_watch_for_changes(Box::new({
+            let mut cx = cx.to_async();
+            let change_watches = change_watches.clone();
+            move |ran| {
+                if change_watches.callbacks.is_empty() {
+                    return None;
+                }
+                let now = Instant::now();
+                let wait = change_watches.due_in(ran, now);
+                if !wait.is_zero() {
+                    return Some(wait);
+                }
+                wgpui_scope!("wgpui: change watches");
+                handle
+                    .update(&mut cx, |_, window, cx| change_watches.run(now, window, cx))
+                    .log_err();
+                Some(QUIET_WATCH_INTERVAL)
             }
         }));
         platform_window.on_resize(Box::new({
@@ -2575,6 +2652,7 @@ impl Window {
             next_slab_token: 0,
             next_layer_id: 0,
             next_frame_callbacks,
+            change_watches,
             next_hitbox_id: HitboxId(0),
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
@@ -3303,6 +3381,30 @@ impl Window {
     /// Schedule the given closure to be run directly after the current frame is rendered.
     pub fn on_next_frame(&self, callback: impl FnOnce(&mut Window, &mut App) + 'static) {
         RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
+    }
+
+    /// Calls `callback` when something it reads may have changed, until it
+    /// returns `false` or the subscription is dropped: before every frame,
+    /// after the UI thread handled an event or ran a task, and ten times a
+    /// second otherwise.
+    ///
+    /// For a view that shows state GPUI cannot see change (behind a lock, on
+    /// another thread): compare it with what was drawn and `cx.notify()` on a
+    /// difference. Unlike [`Self::on_next_frame`], this asks for no frame, so
+    /// the window still sleeps while nothing changes. A callback that needs
+    /// the next frame whatever happens can ask for it with `on_next_frame`.
+    ///
+    /// Keep `callback` cheap. It does not run while the window has no area.
+    pub fn watch_for_changes(
+        &self,
+        callback: impl FnMut(&mut Window, &mut App) -> bool + 'static,
+    ) -> Subscription {
+        let (subscription, activate) = self
+            .change_watches
+            .callbacks
+            .insert((), Box::new(callback));
+        activate();
+        subscription
     }
 
     /// Asynchronously capture the last presented bounds of an element.
@@ -16865,6 +16967,8 @@ mod display_only_predicate_tests {
 
 #[cfg(test)]
 mod display_only_frame_tests {
+    use super::{ChangeWatches, Instant, QUIET_WATCH_INTERVAL, WATCH_INTERVAL};
+    use std::{cell::Cell, rc::Rc, time::Duration};
     use crate::{TestAppContext, Window, prelude::*, px, size};
 
     struct CountingView {
@@ -16911,6 +17015,68 @@ mod display_only_frame_tests {
                 assert!(!test_window.frame_wanted());
             })
             .unwrap();
+    }
+
+    /// A watch sees state GPUI cannot, and the window sleeps between changes.
+    #[gpui::test]
+    fn a_change_watch_draws_on_a_change_and_asks_for_no_frame(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(800.), px(600.)), move |_, _| CountingView {
+            renders: Default::default(),
+        });
+        let window: crate::AnyWindowHandle = window.into();
+        let test_window = cx.test_window(window);
+        assert_eq!(test_window.watch_for_changes(true), None, "no watch");
+
+        let hidden = Rc::new(Cell::new(0));
+        let rounds = Rc::new(Cell::new(0));
+        let subscription = window
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear();
+                window.present();
+                let (hidden, rounds, mut seen) = (hidden.clone(), rounds.clone(), 0);
+                window.watch_for_changes(move |window, _| {
+                    rounds.set(rounds.get() + 1);
+                    if std::mem::replace(&mut seen, hidden.get()) != seen {
+                        window.on_next_frame(|_, _| {});
+                    }
+                    true
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            test_window.watch_for_changes(false),
+            Some(QUIET_WATCH_INTERVAL)
+        );
+        assert_eq!(rounds.get(), 1);
+        assert!(!test_window.frame_wanted(), "nothing changed: idle");
+
+        hidden.set(1);
+        assert!(test_window.watch_for_changes(false).unwrap() > WATCH_INTERVAL);
+        assert_eq!(rounds.get(), 1, "too early for a quiet round");
+        assert!(test_window.watch_for_changes(true).unwrap() <= WATCH_INTERVAL);
+        std::thread::sleep(WATCH_INTERVAL);
+        assert_eq!(
+            test_window.watch_for_changes(false),
+            Some(QUIET_WATCH_INTERVAL),
+            "the round that came too early still runs"
+        );
+        assert_eq!(rounds.get(), 2);
+        assert!(test_window.frame_wanted(), "the change");
+
+        drop(subscription);
+        assert_eq!(test_window.watch_for_changes(true), None);
+    }
+
+    #[test]
+    fn change_watches_run_soon_after_work_and_rarely_otherwise() {
+        let watches = ChangeWatches::new();
+        let start = Instant::now();
+        assert_eq!(watches.due_in(false, start), Duration::ZERO, "never ran");
+        watches.last_round.set(Some(start));
+        assert_eq!(watches.due_in(false, start), QUIET_WATCH_INTERVAL);
+        assert_eq!(watches.due_in(true, start), WATCH_INTERVAL);
+        assert_eq!(watches.due_in(false, start), WATCH_INTERVAL, "remembered");
+        assert_eq!(watches.due_in(false, start + WATCH_INTERVAL), Duration::ZERO);
     }
 
     #[gpui::test]
