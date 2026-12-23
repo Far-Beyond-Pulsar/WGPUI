@@ -2344,6 +2344,7 @@ fn create_filter_group_textures(
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             (texture, view)
@@ -2482,7 +2483,7 @@ impl WgpuRenderer {
         let format = surface_capabilities
             .formats
             .iter()
-            .find(|f| !f.is_srgb())
+            .find(|f| !f.has_srgb_suffix())
             .copied()
             .unwrap_or(surface_capabilities.formats[0]);
 
@@ -2675,6 +2676,7 @@ impl WgpuRenderer {
             format: self.surface_configuration.format,
             usage: self.surface_configuration.usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     }
 
@@ -2927,6 +2929,7 @@ impl WgpuRenderer {
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         let persistent_framebuffer_view =
@@ -2948,6 +2951,7 @@ impl WgpuRenderer {
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         let backdrop_blur_texture_view =
@@ -3270,6 +3274,7 @@ impl WgpuRenderer {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         crate::render_stats::count("layer: texture allocated");
@@ -5527,6 +5532,7 @@ impl WgpuRenderer {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
 
         let persistent_framebuffer_view =
@@ -5555,6 +5561,7 @@ impl WgpuRenderer {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
         let backdrop_blur_texture_view =
             backdrop_blur_texture.create_view(&wgpu::TextureViewDescriptor::default());

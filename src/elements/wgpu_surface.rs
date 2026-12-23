@@ -223,7 +223,7 @@ impl WgpuSurfaceHandle {
     /// // Present with GPU sync
     /// surface.present_synced(submission_idx);
     /// ```
-    pub fn present_synced(&self, submission_index: wgpu::SubmissionIndex) {
+    pub fn present_synced(&self, submission_index: Option<wgpu::SubmissionIndex>) {
         // Atomically swap rendering ↔ ready buffers with GPU sync
         self.inner
             .registry
@@ -250,7 +250,7 @@ impl WgpuSurfaceHandle {
     /// Prefer this over [`present_synced()`](Self::present_synced) for render
     /// threads embedded in a live GPUI view: `present_synced` drives repaints from
     /// the render thread, which forces a full window refresh per presented frame.
-    pub fn present_synced_silent(&self, submission_index: wgpu::SubmissionIndex) {
+    pub fn present_synced_silent(&self, submission_index: Option<wgpu::SubmissionIndex>) {
         self.inner
             .registry
             .swap_rendering_ready(self.inner.surface_id, submission_index);

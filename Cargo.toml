@@ -103,7 +103,7 @@ wasm-bindgen-futures = { version = "0.4", optional = true }
 [target.'cfg(target_family = "wasm")'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
 winit = "0.30.12"
-wgpu = { version = "30", default-features = false, features = [
+wgpu = { version = "31", default-features = false, features = [
     "web",
     "webgpu",
     "wgsl",
@@ -123,7 +123,7 @@ web-time = "1.0"
 clipboard-rs = { version = "0.3.5", default-features = false, features = ["image", "wayland"] }
 device_query = "2.1"
 winit = "0.30.12"
-wgpu = { version = "30", default-features = false, features = [
+wgpu = { version = "31", default-features = false, features = [
     "web",
     "webgpu",
     "dx12",
@@ -188,8 +188,6 @@ x11-dl = "2.21.0"
 
 [dev-dependencies]
 backtrace = "0.3"
-helio = { git = "https://github.com/Far-Beyond-Pulsar/Helio", rev = "04a38328c6d1329272072ade89d07098737df6b8" }
-helio-default-graphs = { git = "https://github.com/Far-Beyond-Pulsar/Helio", rev = "04a38328c6d1329272072ade89d07098737df6b8" }
 glam = "0.33"
 libloading = "0.8"
 env_logger = "0.11"
@@ -257,10 +255,6 @@ path = "examples/learn/text.rs"
 [[example]]
 name = "emoji_display"
 path = "examples/learn/emoji_display.rs"
-
-[[example]]
-name = "wgpu_surface"
-path = "examples/learn/wgpu_surface.rs"
 
 [[example]]
 name = "wgpu_surface_basic"

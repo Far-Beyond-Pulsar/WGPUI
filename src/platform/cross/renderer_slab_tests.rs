@@ -436,6 +436,7 @@ impl PixelHarness {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -1176,6 +1177,7 @@ impl PixelHarness {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -1833,6 +1835,7 @@ fn render_stripes_via_buffer(
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let bake_view = bake_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -1932,6 +1935,7 @@ fn render_stripes_via_buffer(
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let composite_view = composite_target.create_view(&wgpu::TextureViewDescriptor::default());
 

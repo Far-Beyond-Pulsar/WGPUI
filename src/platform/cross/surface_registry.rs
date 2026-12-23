@@ -179,10 +179,15 @@ impl SurfaceRegistry {
     /// to the compositor and gives the external thread a recycled buffer to render into.
     ///
     /// The `submission_idx` is stored to track GPU work completion, allowing the compositor
-    /// to poll before sampling to prevent reading incomplete frames.
+    /// to poll before sampling to prevent reading incomplete frames. It is what
+    /// `Queue::submit` returned: `None` when wgpu refused the submission.
     ///
     /// Returns immediately without blocking.
-    pub fn swap_rendering_ready(&self, id: SurfaceId, submission_idx: wgpu::SubmissionIndex) {
+    pub fn swap_rendering_ready(
+        &self,
+        id: SurfaceId,
+        submission_idx: Option<wgpu::SubmissionIndex>,
+    ) {
         if let Some(tb) = self.lock_surfaces().get(&id) {
             let current = tb.state.load(Ordering::Acquire);
             let (rendering, ready, display) = TripleBuffer::unpack_state(current);
@@ -196,7 +201,7 @@ impl SurfaceRegistry {
             );
 
             // Store submission index for the buffer we just rendered to
-            tb.submission_indices.lock().unwrap()[rendering as usize] = Some(submission_idx);
+            tb.submission_indices.lock().unwrap()[rendering as usize] = submission_idx;
 
             // Atomic swap: rendering ↔ ready
             let mut current = tb.state.load(Ordering::Acquire);
@@ -592,6 +597,7 @@ impl SurfaceRegistry {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | deep_capture_readback,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
 

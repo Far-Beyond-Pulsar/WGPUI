@@ -393,7 +393,6 @@ impl Render for My3DView {
 
 ```
 cargo run --example wgpu_surface_basic
-cargo run --example wgpu_surface       # full Helio scene renderer integration
 ```
 
 ### Text
@@ -459,7 +458,6 @@ window.dispatch_action(Save.boxed_clone(), cx);
 | `custom_drawing` | `canvas`, `PathBuilder`, `paint_quad` | `cargo run --example custom_drawing` |
 | `text` | Font sizes/weights, alignment, overflow, styled text | `cargo run --example text` |
 | `wgpu_surface_basic` | Minimal wgpu render pass inside UI | `cargo run --example wgpu_surface_basic` |
-| `wgpu_surface` | Helio 3D scene renderer embedded in UI | `cargo run --example wgpu_surface` |
 
 ### Legacy (reference)
 

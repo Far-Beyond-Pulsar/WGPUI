@@ -702,6 +702,7 @@ fn render_pipeline_offscreen(
         format: REPLAY_TARGET_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -1084,6 +1085,7 @@ fn create_placeholder_backdrop_texture_bind_group(
         format: REPLAY_TARGET_FORMAT,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let placeholder_bytes = placeholder_checkerboard_rgba(width, height, 16);
     queue.write_texture(
@@ -1451,6 +1453,7 @@ fn create_atlas_texture_bind_group(
         format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     if !contents.bytes.is_empty() {
         queue.write_texture(
