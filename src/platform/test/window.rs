@@ -7,6 +7,7 @@ use crate::{
 use collections::HashMap;
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use std::time::Duration;
 use std::{
     rc::{Rc, Weak},
     sync::{self, Arc},
@@ -31,6 +32,7 @@ pub(crate) struct TestWindowState {
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     moved_callback: Option<Box<dyn FnMut()>>,
     frame_wanted_callback: Option<Box<dyn FnMut() -> bool>>,
+    watch_for_changes_callback: Option<Box<dyn FnMut(bool) -> Option<Duration>>>,
     input_handler: Option<PlatformInputHandler>,
     is_fullscreen: bool,
     /// The GPU device `create_wgpu_surface` makes surfaces on, once a test
@@ -76,6 +78,7 @@ impl TestWindow {
             should_close_handler: None,
             hit_test_window_control_callback: None,
             frame_wanted_callback: None,
+            watch_for_changes_callback: None,
             input_callback: None,
             active_status_change_callback: None,
             hover_status_change_callback: None,
@@ -116,6 +119,14 @@ impl TestWindow {
             .frame_wanted_callback
             .as_mut()
             .is_some_and(|callback| callback())
+    }
+
+    /// What a platform's event loop calls before [`Self::frame_wanted`].
+    pub(crate) fn watch_for_changes(&self, ran: bool) -> Option<Duration> {
+        let mut callback = self.0.lock().watch_for_changes_callback.take()?;
+        let again = callback(ran);
+        self.0.lock().watch_for_changes_callback = Some(callback);
+        again
     }
 
     pub fn simulate_input(&mut self, event: PlatformInput) -> bool {
@@ -257,6 +268,10 @@ impl PlatformWindow for TestWindow {
 
     fn on_frame_wanted(&self, callback: Box<dyn FnMut() -> bool>) {
         self.0.lock().frame_wanted_callback = Some(callback);
+    }
+
+    fn on_watch_for_changes(&self, callback: Box<dyn FnMut(bool) -> Option<Duration>>) {
+        self.0.lock().watch_for_changes_callback = Some(callback);
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(crate::PlatformInput) -> DispatchEventResult>) {

@@ -273,6 +273,8 @@ struct AppState {
     pending_releases: FxHashMap<winit::window::WindowId, HashSet<MouseButton>>,
     wgpu_context: ContextSlot,
     wgpu_options: WgpuOptions,
+    /// Something ran since the last `about_to_wait`.
+    ran_since_wait: bool,
     /// When a replacement for a lost device was last tried and failed.
     #[cfg(not(target_family = "wasm"))]
     last_device_attempt: Option<Instant>,
@@ -421,6 +423,7 @@ impl Platform for CrossPlatform {
             pending_releases: FxHashMap::default(),
             active_context: self.active_context.clone(),
             idle_scope: None,
+            ran_since_wait: false,
             wgpu_context: self.wgpu_context.clone(),
             wgpu_options: self.wgpu_options.clone(),
             proxy: self.event_loop_proxy.clone(),
@@ -450,6 +453,7 @@ impl Platform for CrossPlatform {
             pending_releases: FxHashMap::default(),
             active_context: self.active_context.clone(),
             idle_scope: None,
+            ran_since_wait: false,
             wgpu_context: self.wgpu_context.clone(),
             wgpu_options: self.wgpu_options.clone(),
             last_device_attempt: None,
@@ -1300,6 +1304,7 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: CrossEvent) {
+        self.ran_since_wait = true;
         wgpui_scope!("Main: user_event");
         let _ui_work = crate::ui_work::enter(crate::ui_work::UiWork::Stage("Main: user_event"));
         #[cfg(target_family = "wasm")]
@@ -1387,6 +1392,7 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
         wgpui_scope!("Main: device_event");
         if let winit::event::DeviceEvent::Button { button, state } = event {
             if let Some(mouse_button) = device_button_to_gpui(button) {
+                self.ran_since_wait = true;
                 if crate::window::debug_mouse() {
                     eprintln!(
                         "[WGPUI] DeviceEvent Button {} {:?} pressed_button={:?}",
@@ -1516,6 +1522,7 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
         {
             // Windows sends no move during a drag from outside: ask for it.
             next_wake = next_wake.min(now + FRAME_POLL_INTERVAL);
+            self.ran_since_wait = true;
             let previous_position = window.0.state.mouse_position.get();
             let position = window.external_drag_position();
             if position != previous_position {
@@ -1533,7 +1540,17 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
         for window in self.windows.values() {
             window.dispatch_touchpad(self.current_modifiers);
             if window.touchpad_active() {
+                self.ran_since_wait = true;
                 next_wake = next_wake.min(now + FRAME_POLL_INTERVAL);
+            }
+        }
+
+        // All of them before any window is asked: one window's watch can make
+        // another want a frame.
+        let ran = std::mem::take(&mut self.ran_since_wait);
+        for window in self.windows.values() {
+            if let Some(again) = window.watch_for_changes(ran) {
+                next_wake = next_wake.min(now + again);
             }
         }
 
@@ -1658,6 +1675,7 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
         window_id: winit::window::WindowId,
         event: winit::event::WindowEvent,
     ) {
+        self.ran_since_wait = true;
         // One span per winit event, named by kind; everything the event causes
         // (input dispatch, resize, redraw) nests underneath.
         let _window_event_scope =

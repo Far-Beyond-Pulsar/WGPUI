@@ -416,6 +416,11 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// that schedules frames itself must ask after running application code,
     /// before it sleeps: marking a window dirty does not wake the platform.
     fn on_frame_wanted(&self, _callback: Box<dyn FnMut() -> bool>) {}
+    /// Lets the window look for changes that marked nothing dirty
+    /// ([`Window::watch_for_changes`]). Such a platform must call it before it
+    /// asks whether a frame is wanted, with whether it ran application code
+    /// since the last call, and again after the returned time at the latest.
+    fn on_watch_for_changes(&self, _callback: Box<dyn FnMut(bool) -> Option<Duration>>) {}
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>);
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>);
     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>);
