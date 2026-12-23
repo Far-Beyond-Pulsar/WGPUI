@@ -428,11 +428,6 @@ mod conditional {
             self.active_layout.as_ref()
         }
 
-        /// Set layout info for the active element.
-        pub(crate) fn set_active_layout(&mut self, layout: InspectorLayoutInfo) {
-            self.active_layout = Some(layout);
-        }
-
         /// Whether a tree node is collapsed.
         pub fn is_collapsed(&self, id: &InspectorElementId) -> bool {
             self.collapsed_nodes.get(id).copied().unwrap_or(false)

@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::Mutex;
 
 use crate::{
-    Bounds, Div, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Styled as _, div,
+    Bounds, Div, IntoElement, ParentElement as _, Pixels, Styled as _, div,
 };
 
 /// The latest copy of an exported region.

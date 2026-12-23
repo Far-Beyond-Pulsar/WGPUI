@@ -1191,7 +1191,7 @@ fn render_backdrop_filters_step(
 
     let color_targets = [Some(wgpu::ColorTargetState {
         format: REPLAY_TARGET_FORMAT,
-        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
         write_mask: wgpu::ColorWrites::ALL,
     })];
 

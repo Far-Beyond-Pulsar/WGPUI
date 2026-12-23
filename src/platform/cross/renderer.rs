@@ -1,48 +1,20 @@
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 use collections::{FxHashMap, FxHashSet};
 use wgpu::util::DeviceExt;
 use wgpu::CurrentSurfaceTexture;
 
 use crate::{
-    AtlasTextureId, AtlasTile, BackdropFilter, DevicePixels, FilterBoundary, GpuSpecs,
-    GradientStop, LayerKey, LinearColorStop, MonochromeSprite, Pixels, PlatformAtlas,
-    PrimitiveBatch, Quad, ScaledPixels, Scene, TransformationMatrix, color, geometry,
+    AtlasTextureId, BackdropFilter, DevicePixels, FilterBoundary, GpuSpecs, LayerKey, PlatformAtlas,
+    PrimitiveBatch, Scene, geometry,
     platform::cross::{
         atlas::WgpuAtlas,
         render_context::{WgpuContext, ensure_buffer_size},
         slab::{SlabKind, MIN_CLASS},
         slab_gpu::{self, GpuLayerTransform, SlabGpuBuffers, SlabRegistry, SyncPlan},
         surface_health::SurfaceHealth,
-        surface_registry::SurfaceId,
     },
 };
-
-const fn map_attributes<const N: usize>(
-    attribs: &'static [wgpu::VertexAttribute; N],
-    location_offset: u32,
-    offset_offset: wgpu::BufferAddress,
-) -> [wgpu::VertexAttribute; N] {
-    let mut result = [wgpu::VertexAttribute {
-        offset: 0,
-        shader_location: 0,
-        // NOTE(mdeand): Dummy format, will be overwritten.
-        format: wgpu::VertexFormat::Uint8x2,
-    }; N];
-    let mut i = 0;
-
-    while i < result.len() {
-        result[i] = wgpu::VertexAttribute {
-            offset: attribs[i].offset + offset_offset,
-            shader_location: attribs[i].shader_location + location_offset,
-            format: attribs[i].format,
-        };
-        i += 1;
-    }
-
-    result
-}
 
 /// Fragment-stage translate-undo edits, per shader: patterns that must occur
 /// exactly once in that shader's body and get rewritten to route through
@@ -208,157 +180,6 @@ fn slab_shader_source(name: &str, group: u32, body: &'static str) -> std::borrow
     std::borrow::Cow::Owned(source)
 }
 
-impl color::Hsla {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 4] = &[
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(color::Hsla, h) as wgpu::BufferAddress,
-            shader_location: 0,
-            format: wgpu::VertexFormat::Float32,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(color::Hsla, s) as wgpu::BufferAddress,
-            shader_location: 1,
-            format: wgpu::VertexFormat::Float32,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(color::Hsla, l) as wgpu::BufferAddress,
-            shader_location: 2,
-            format: wgpu::VertexFormat::Float32,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(color::Hsla, a) as wgpu::BufferAddress,
-            shader_location: 3,
-            format: wgpu::VertexFormat::Float32,
-        },
-    ];
-}
-
-impl color::GradientStop {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 2] = &[
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(GradientStop, color) as wgpu::BufferAddress,
-            shader_location: 0,
-            format: wgpu::VertexFormat::Float32x4,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(GradientStop, position) as wgpu::BufferAddress,
-            shader_location: 1,
-            format: wgpu::VertexFormat::Float32,
-        },
-    ];
-}
-
-impl color::LinearColorStop {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 2] = &[
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(LinearColorStop, color) as wgpu::BufferAddress,
-            shader_location: 0,
-            format: wgpu::VertexFormat::Float32x4,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(LinearColorStop, percentage) as wgpu::BufferAddress,
-            shader_location: 1,
-            format: wgpu::VertexFormat::Float32,
-        },
-    ];
-}
-
-impl color::Background {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 9] = &{
-        let linear_color_stop_vertex_attributes = map_attributes(
-            GradientStop::VERTEX_ATTRIBUTES,
-            7,
-            std::mem::offset_of!(color::Background, colors) as wgpu::BufferAddress,
-        );
-
-        [
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::Background, tag) as wgpu::BufferAddress,
-                shader_location: 0,
-                format: wgpu::VertexFormat::Uint32,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::Background, color_space) as wgpu::BufferAddress,
-                shader_location: 1,
-                format: wgpu::VertexFormat::Uint32,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::Background, solid) as wgpu::BufferAddress,
-                shader_location: 2,
-                format: wgpu::VertexFormat::Uint32,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::Background, param0) as wgpu::BufferAddress,
-                shader_location: 3,
-                format: wgpu::VertexFormat::Float32,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::Background, param1) as wgpu::BufferAddress,
-                shader_location: 4,
-                format: wgpu::VertexFormat::Float32,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::Background, param2) as wgpu::BufferAddress,
-                shader_location: 5,
-                format: wgpu::VertexFormat::Float32,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::Background, param3) as wgpu::BufferAddress,
-                shader_location: 6,
-                format: wgpu::VertexFormat::Float32,
-            },
-            linear_color_stop_vertex_attributes[0],
-            linear_color_stop_vertex_attributes[1],
-            // wgpu::VertexAttribute {
-            //     offset: std::mem::offset_of!(color::Background, pad) as wgpu::BufferAddress,
-            //     shader_location: 9,
-            //     format: wgpu::VertexFormat::Uint8,
-            // },
-        ]
-    };
-}
-
-impl color::TextColor {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 7] = &{
-        let linear_color_stop_vertex_attributes = map_attributes(
-            LinearColorStop::VERTEX_ATTRIBUTES,
-            4,
-            std::mem::offset_of!(color::TextColor, colors) as wgpu::BufferAddress,
-        );
-
-        [
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::TextColor, tag) as wgpu::BufferAddress,
-                shader_location: 0,
-                format: wgpu::VertexFormat::Uint32,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::TextColor, color_space) as wgpu::BufferAddress,
-                shader_location: 1,
-                format: wgpu::VertexFormat::Uint32,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::TextColor, solid) as wgpu::BufferAddress,
-                shader_location: 2,
-                format: wgpu::VertexFormat::Uint32,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::TextColor, gradient_angle_or_reserved)
-                    as wgpu::BufferAddress,
-                shader_location: 3,
-                format: wgpu::VertexFormat::Float32,
-            },
-            linear_color_stop_vertex_attributes[0],
-            linear_color_stop_vertex_attributes[1],
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(color::TextColor, pad) as wgpu::BufferAddress,
-                shader_location: 6,
-                format: wgpu::VertexFormat::Uint32,
-            },
-        ]
-    };
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct GlobalParams {
@@ -371,103 +192,11 @@ struct GlobalParams {
 // byte size up to a multiple of its 16-byte binding alignment.
 const _: () = assert!(std::mem::size_of::<GlobalParams>() == 16);
 
-impl GlobalParams {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 3] = &[
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(GlobalParams, viewport_size) as wgpu::BufferAddress,
-            shader_location: 0,
-            format: wgpu::VertexFormat::Float32x2,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(GlobalParams, premultimated_alpha) as wgpu::BufferAddress,
-            shader_location: 1,
-            format: wgpu::VertexFormat::Uint32,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(GlobalParams, pad) as wgpu::BufferAddress,
-            shader_location: 2,
-            format: wgpu::VertexFormat::Uint32,
-        },
-    ];
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Bounds {
     origin: [f32; 2],
     size: [f32; 2],
-}
-
-impl geometry::Corners<ScaledPixels> {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 4] = &[
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(geometry::Corners<ScaledPixels>, top_left)
-                as wgpu::BufferAddress,
-            shader_location: 0,
-            format: wgpu::VertexFormat::Float32,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(geometry::Corners<ScaledPixels>, top_right)
-                as wgpu::BufferAddress,
-            shader_location: 1,
-            format: wgpu::VertexFormat::Float32,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(geometry::Corners<ScaledPixels>, bottom_right)
-                as wgpu::BufferAddress,
-            shader_location: 2,
-            format: wgpu::VertexFormat::Float32,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(geometry::Corners<ScaledPixels>, bottom_left)
-                as wgpu::BufferAddress,
-            shader_location: 3,
-            format: wgpu::VertexFormat::Float32,
-        },
-    ];
-}
-
-impl geometry::Edges<ScaledPixels> {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 4] = &[
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(geometry::Edges<ScaledPixels>, top) as wgpu::BufferAddress,
-            shader_location: 0,
-            format: wgpu::VertexFormat::Float32,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(geometry::Edges<ScaledPixels>, right)
-                as wgpu::BufferAddress,
-            shader_location: 1,
-            format: wgpu::VertexFormat::Float32,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(geometry::Edges<ScaledPixels>, bottom)
-                as wgpu::BufferAddress,
-            shader_location: 2,
-            format: wgpu::VertexFormat::Float32,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(geometry::Edges<ScaledPixels>, left)
-                as wgpu::BufferAddress,
-            shader_location: 3,
-            format: wgpu::VertexFormat::Float32,
-        },
-    ];
-}
-
-impl Bounds {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 2] = &[
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(Bounds, origin) as wgpu::BufferAddress,
-            shader_location: 0,
-            format: wgpu::VertexFormat::Float32x2,
-        },
-        wgpu::VertexAttribute {
-            offset: std::mem::offset_of!(Bounds, size) as wgpu::BufferAddress,
-            shader_location: 1,
-            format: wgpu::VertexFormat::Float32x2,
-        },
-    ];
 }
 
 #[repr(C)]
@@ -478,100 +207,6 @@ struct SurfaceParams {
     color_conversion: u32,
     _pad: [u32; 3],
     _tail_pad: [u32; 4],
-}
-
-impl Quad {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 22] = &{
-        let bounds_vertex_attributes = map_attributes(
-            Bounds::VERTEX_ATTRIBUTES,
-            2,
-            std::mem::offset_of!(Quad, bounds) as wgpu::BufferAddress,
-        );
-
-        let content_mask_vertex_attributes = map_attributes(
-            Bounds::VERTEX_ATTRIBUTES,
-            4,
-            std::mem::offset_of!(Quad, content_mask) as wgpu::BufferAddress,
-        );
-
-        let background_vertex_attributes = map_attributes(
-            color::Background::VERTEX_ATTRIBUTES,
-            6,
-            std::mem::offset_of!(Quad, background) as wgpu::BufferAddress,
-        );
-
-        let border_color_vertex_attributes = map_attributes(
-            color::Hsla::VERTEX_ATTRIBUTES,
-            11,
-            std::mem::offset_of!(Quad, border_color) as wgpu::BufferAddress,
-        );
-
-        let corner_radii_vertex_attributes = map_attributes(
-            geometry::Corners::<ScaledPixels>::VERTEX_ATTRIBUTES,
-            15,
-            std::mem::offset_of!(Quad, corner_radii) as wgpu::BufferAddress,
-        );
-
-        let border_widths_vertex_attributes = map_attributes(
-            geometry::Edges::<ScaledPixels>::VERTEX_ATTRIBUTES,
-            19,
-            std::mem::offset_of!(Quad, border_widths) as wgpu::BufferAddress,
-        );
-
-        [
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(Quad, order) as wgpu::BufferAddress,
-                shader_location: 0,
-                format: wgpu::VertexFormat::Uint32,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(Quad, border_style) as wgpu::BufferAddress,
-                shader_location: 1,
-                format: wgpu::VertexFormat::Uint32,
-            },
-            bounds_vertex_attributes[0],
-            bounds_vertex_attributes[1],
-            content_mask_vertex_attributes[0],
-            content_mask_vertex_attributes[1],
-            background_vertex_attributes[0],
-            background_vertex_attributes[1],
-            background_vertex_attributes[2],
-            background_vertex_attributes[3],
-            border_color_vertex_attributes[0],
-            border_color_vertex_attributes[1],
-            border_color_vertex_attributes[2],
-            border_color_vertex_attributes[3],
-            corner_radii_vertex_attributes[0],
-            corner_radii_vertex_attributes[1],
-            corner_radii_vertex_attributes[2],
-            corner_radii_vertex_attributes[3],
-            border_widths_vertex_attributes[0],
-            border_widths_vertex_attributes[1],
-            border_widths_vertex_attributes[2],
-            border_widths_vertex_attributes[3],
-        ]
-    };
-}
-
-#[repr(C)]
-struct QuadsData {
-    globals: GlobalParams,
-}
-
-#[repr(C)]
-struct ShadowsData {
-    globals: GlobalParams,
-}
-
-#[repr(C)]
-struct PathRasterizationData {
-    globals: GlobalParams,
-}
-
-struct PathsData {
-    globals: GlobalParams,
-    t_sprite: wgpu::TextureView,
-    s_sprite: wgpu::Sampler,
 }
 
 /// Per-vertex data uploaded to the GPU for path rendering.
@@ -589,250 +224,6 @@ struct GpuPathVertex {
 // Stride expected by `array<GpuPathVertex>` in paths.wgsl's storage buffer.
 const _: () = assert!(std::mem::size_of::<GpuPathVertex>() == 48);
 
-struct UnderlinesData {
-    globals: GlobalParams,
-}
-
-struct MonoSpritesData {
-    globals: GlobalParams,
-    gamma_ratios: [f32; 4],
-    grayscale_enhanced_contrast: f32,
-    t_sprite: wgpu::TextureView,
-    s_sprite: wgpu::Sampler,
-}
-
-struct PolySpritesData {
-    globals: GlobalParams,
-    t_sprite: wgpu::TextureView,
-    s_sprite: wgpu::Sampler,
-}
-
-struct SurfacesData {
-    globals: GlobalParams,
-    surface_params: SurfaceParams,
-    t_y: wgpu::TextureView,
-    t_cb_cr: wgpu::TextureView,
-    s_texture: wgpu::Sampler,
-}
-
-struct PathSprite {
-    bounds: geometry::Bounds<f32>,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PathRasterizationVertex {
-    xy_position: geometry::Point<ScaledPixels>,
-    st_position: geometry::Point<f32>,
-    color: color::Background,
-    bounds: geometry::Bounds<f32>,
-}
-
-impl PathRasterizationVertex {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 10] = &{
-        let color_vertex_attributes = map_attributes(
-            color::Background::VERTEX_ATTRIBUTES,
-            2,
-            std::mem::offset_of!(PathRasterizationVertex, color) as wgpu::BufferAddress,
-        );
-
-        let bounds_vertex_attributes = map_attributes(
-            Bounds::VERTEX_ATTRIBUTES,
-            8,
-            std::mem::offset_of!(PathRasterizationVertex, bounds) as wgpu::BufferAddress,
-        );
-
-        [
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(PathRasterizationVertex, xy_position)
-                    as wgpu::BufferAddress,
-                shader_location: 0,
-                format: wgpu::VertexFormat::Float32x2,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(PathRasterizationVertex, st_position)
-                    as wgpu::BufferAddress,
-                shader_location: 1,
-                format: wgpu::VertexFormat::Float32x2,
-            },
-            color_vertex_attributes[0],
-            color_vertex_attributes[1],
-            color_vertex_attributes[2],
-            color_vertex_attributes[3],
-            color_vertex_attributes[4],
-            color_vertex_attributes[5],
-            bounds_vertex_attributes[0],
-            bounds_vertex_attributes[1],
-        ]
-    };
-
-    fn layout() -> wgpu::VertexBufferLayout<'static> {
-        wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<PathRasterizationVertex>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: Self::VERTEX_ATTRIBUTES,
-        }
-    }
-}
-
-impl AtlasTextureId {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 2] = &{
-        [
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(AtlasTextureId, index) as wgpu::BufferAddress,
-                format: wgpu::VertexFormat::Uint32,
-                shader_location: 0,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(AtlasTextureId, kind) as wgpu::BufferAddress,
-                format: wgpu::VertexFormat::Uint32,
-                shader_location: 1,
-            },
-        ]
-    };
-}
-
-#[repr(C)]
-struct AtlasBounds {
-    origin: [i32; 2],
-    size: [i32; 2],
-}
-
-impl AtlasBounds {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 2] = &{
-        [
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(AtlasBounds, origin) as wgpu::BufferAddress,
-                format: wgpu::VertexFormat::Sint32x2,
-                shader_location: 0,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(AtlasBounds, size) as wgpu::BufferAddress,
-                format: wgpu::VertexFormat::Sint32x2,
-                shader_location: 1,
-            },
-        ]
-    };
-}
-
-impl AtlasTile {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 6] = &{
-        let texture_id_vertex_attributes = map_attributes(
-            AtlasTextureId::VERTEX_ATTRIBUTES,
-            0,
-            std::mem::offset_of!(AtlasTile, texture_id) as wgpu::BufferAddress,
-        );
-
-        let bounds_vertex_attributes = map_attributes(
-            AtlasBounds::VERTEX_ATTRIBUTES,
-            4,
-            std::mem::offset_of!(AtlasTile, bounds) as wgpu::BufferAddress,
-        );
-
-        [
-            texture_id_vertex_attributes[0],
-            texture_id_vertex_attributes[1],
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(AtlasTile, tile_id) as wgpu::BufferAddress,
-                format: wgpu::VertexFormat::Uint32,
-                shader_location: 2,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(AtlasTile, padding) as wgpu::BufferAddress,
-                format: wgpu::VertexFormat::Uint32,
-                shader_location: 3,
-            },
-            bounds_vertex_attributes[0],
-            bounds_vertex_attributes[1],
-        ]
-    };
-}
-
-impl TransformationMatrix {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 2] = &{
-        [
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(TransformationMatrix, rotation_scale)
-                    as wgpu::BufferAddress,
-                format: wgpu::VertexFormat::Float32x4,
-                shader_location: 0,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(TransformationMatrix, translation)
-                    as wgpu::BufferAddress,
-                format: wgpu::VertexFormat::Float32x2,
-                shader_location: 1,
-            },
-        ]
-    };
-}
-
-impl MonochromeSprite {
-    const VERTEX_ATTRIBUTES: &'static [wgpu::VertexAttribute; 21] = &{
-        let bounds_vertex_attributes = map_attributes(
-            Bounds::VERTEX_ATTRIBUTES,
-            2,
-            std::mem::offset_of!(MonochromeSprite, bounds) as wgpu::BufferAddress,
-        );
-
-        let content_mask_vertex_attributes = map_attributes(
-            Bounds::VERTEX_ATTRIBUTES,
-            4,
-            std::mem::offset_of!(MonochromeSprite, content_mask) as wgpu::BufferAddress,
-        );
-
-        let text_color_vertex_attributes = map_attributes(
-            color::TextColor::VERTEX_ATTRIBUTES,
-            6,
-            std::mem::offset_of!(MonochromeSprite, text_color) as wgpu::BufferAddress,
-        );
-
-        let tile_vertex_attributes = map_attributes(
-            AtlasTile::VERTEX_ATTRIBUTES,
-            8,
-            std::mem::offset_of!(MonochromeSprite, tile) as wgpu::BufferAddress,
-        );
-
-        let transformation_matrix_vertex_attributes = map_attributes(
-            TransformationMatrix::VERTEX_ATTRIBUTES,
-            14,
-            std::mem::offset_of!(MonochromeSprite, transformation) as wgpu::BufferAddress,
-        );
-
-        [
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(MonochromeSprite, order) as wgpu::BufferAddress,
-                format: wgpu::VertexFormat::Uint32,
-                shader_location: 0,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::offset_of!(MonochromeSprite, pad) as wgpu::BufferAddress,
-                format: wgpu::VertexFormat::Uint32,
-                shader_location: 1,
-            },
-            bounds_vertex_attributes[0],
-            bounds_vertex_attributes[1],
-            content_mask_vertex_attributes[0],
-            content_mask_vertex_attributes[1],
-            text_color_vertex_attributes[0],
-            text_color_vertex_attributes[1],
-            text_color_vertex_attributes[2],
-            text_color_vertex_attributes[3],
-            text_color_vertex_attributes[4],
-            text_color_vertex_attributes[5],
-            text_color_vertex_attributes[6],
-            tile_vertex_attributes[0],
-            tile_vertex_attributes[1],
-            tile_vertex_attributes[2],
-            tile_vertex_attributes[3],
-            tile_vertex_attributes[4],
-            tile_vertex_attributes[5],
-            transformation_matrix_vertex_attributes[0],
-            transformation_matrix_vertex_attributes[1],
-        ]
-    };
-}
-
 #[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct ColorAdjustments {
@@ -846,8 +237,6 @@ struct ColorAdjustments {
 const _: () = assert!(std::mem::size_of::<ColorAdjustments>() == 32);
 
 struct WgpuPipelines {
-    color_targets: Vec<Option<wgpu::ColorTargetState>>,
-
     quads_bind_group_layout: wgpu::BindGroupLayout,
     shadows_bind_group_layout: wgpu::BindGroupLayout,
     backdrop_filters_bind_group_layout: wgpu::BindGroupLayout,
@@ -885,7 +274,6 @@ impl WgpuPipelines {
     pub fn new(
         context: &WgpuContext,
         surface_configuration: &wgpu::SurfaceConfiguration,
-        _path_sample_count: u32,
         globals_buffer: &wgpu::Buffer,
         color_adjustments_buffer: &wgpu::Buffer,
     ) -> Self {
@@ -965,6 +353,14 @@ impl WgpuPipelines {
         let color_targets = &[Some(wgpu::ColorTargetState {
             format: surface_configuration.format,
             blend: Some(blend_mode),
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+
+        // What a filter samples was already blended into a texture, which
+        // leaves it premultiplied whatever the window's alpha mode is.
+        let filter_color_targets = &[Some(wgpu::ColorTargetState {
+            format: surface_configuration.format,
+            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             write_mask: wgpu::ColorWrites::ALL,
         })];
 
@@ -1384,8 +780,6 @@ impl WgpuPipelines {
         // --------------------------------------------------------------------
 
         Self {
-            color_targets: color_targets.to_vec(),
-
             quads_bind_group_layout,
             shadows_bind_group_layout,
             backdrop_filters_bind_group_layout,
@@ -1475,7 +869,7 @@ impl WgpuPipelines {
                         module: &backdrop_filter_shader,
                         entry_point: Some("fs_backdrop_filter"),
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        targets: color_targets,
+                        targets: filter_color_targets,
                     }),
                     multiview_mask: None,
                     cache: None,
@@ -1623,7 +1017,6 @@ impl WgpuPipelines {
 }
 
 struct RenderingParameters {
-    path_sample_count: u32,
     gamma_ratios: [f32; 4],
     grayscale_enhanced_contrast: f32,
 }
@@ -2265,10 +1658,6 @@ impl RenderingParameters {
     fn from_env() -> Self {
         use std::env;
 
-        let path_sample_count = env::var("ZED_PATH_SAMPLE_COUNT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(4);
         let gamma = env::var("ZED_FONTS_GAMMA")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -2282,7 +1671,6 @@ impl RenderingParameters {
             .max(0.0);
 
         Self {
-            path_sample_count,
             gamma_ratios,
             grayscale_enhanced_contrast,
         }
@@ -2320,36 +1708,53 @@ struct LayerTextureEntry {
     last_used_frame: u64,
 }
 
-/// Allocates the pool of full-surface-sized offscreen textures that
-/// content-filter groups render into, one per supported nesting depth.
-fn create_filter_group_textures(
-    device: &wgpu::Device,
-    width: u32,
-    height: u32,
-    format: wgpu::TextureFormat,
-) -> (Vec<wgpu::Texture>, Vec<wgpu::TextureView>) {
-    (0..MAX_FILTER_DEPTH)
-        .map(|_| {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("filter_group_texture"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            (texture, view)
-        })
-        .unzip()
+/// A texture the size and format of the window's swapchain images.
+struct FrameTexture {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+impl FrameTexture {
+    fn new(
+        device: &wgpu::Device,
+        surface_configuration: &wgpu::SurfaceConfiguration,
+        label: &str,
+    ) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: surface_configuration.width,
+                height: surface_configuration.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: surface_configuration.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self { texture, view }
+    }
+}
+
+/// Where content is painted with these filter groups open: the innermost
+/// group that has a texture, or the frame itself.
+fn paint_target<'a>(
+    framebuffer: &'a FrameTexture,
+    filter_groups: &'a [FrameTexture],
+    filter_stack: &[(FilterBoundary, Option<usize>)],
+) -> &'a FrameTexture {
+    filter_stack
+        .iter()
+        .rev()
+        .find_map(|(_, slot)| *slot)
+        .map_or(framebuffer, |slot| &filter_groups[slot])
 }
 
 pub struct WgpuRenderer {
@@ -2373,27 +1778,21 @@ pub struct WgpuRenderer {
     pipelines: WgpuPipelines,
     rendering_parameters: RenderingParameters,
 
-    // cache bind groups for each double-buffered surface (index 0/1)
-    surface_bind_groups:
-        Mutex<HashMap<crate::platform::cross::surface_registry::SurfaceId, [wgpu::BindGroup; 2]>>,
-
-    // Persistent framebuffer for browser-canvas-style blitting
-    persistent_framebuffer: Option<wgpu::Texture>,
-    persistent_framebuffer_view: Option<wgpu::TextureView>,
+    /// What a frame is painted into before it is copied to the swapchain.
+    persistent_framebuffer: FrameTexture,
     pending_frame_captures: Vec<PendingFrameCapture>,
     /// Regions copied into textures of their own after each frame.
     texture_exports: crate::texture_export::ExportCopies,
 
-    // Backdrop blur texture for capturing framebuffer content
-    backdrop_blur_texture: Option<wgpu::Texture>,
-    backdrop_blur_texture_view: Option<wgpu::TextureView>,
-    backdrop_blur_sampler: wgpu::Sampler,
-
-    // Pool of offscreen textures that content-filter groups (`with_filter_layer`)
-    // render into so their content can be blurred and composited as a unit.
-    // Indexed by nesting depth, sized to `MAX_FILTER_DEPTH`.
-    group_textures: Vec<wgpu::Texture>,
-    group_views: Vec<wgpu::TextureView>,
+    /// A copy of what is behind a backdrop blur, for it to sample: a pass
+    /// cannot read the texture it paints into. Made by the first frame that
+    /// has one.
+    backdrop: Option<FrameTexture>,
+    /// What content-filter groups (`with_filter_layer`) paint into, so that
+    /// each is filtered and composited as a unit. Indexed by nesting depth, up
+    /// to `MAX_FILTER_DEPTH`; made by the first frame that nests that deep.
+    filter_groups: Vec<FrameTexture>,
+    filter_sampler: wgpu::Sampler,
 
     // Per-layer persistent slab state (spec #94). The registry owns the
     // allocator and residency decisions; the buffers are the grow-only
@@ -2465,7 +1864,6 @@ impl WgpuRenderer {
         atlas: Arc<WgpuAtlas>,
         width: u32,
         height: u32,
-        path_sample_count: u32,
     ) -> anyhow::Result<Self> {
         let surface = context.instance.create_surface(window.clone())?;
 
@@ -2536,7 +1934,6 @@ impl WgpuRenderer {
             atlas,
             width,
             height,
-            path_sample_count,
             format,
             alpha_mode,
             present_mode,
@@ -2555,10 +1952,8 @@ impl WgpuRenderer {
         atlas: Arc<WgpuAtlas>,
         width: u32,
         height: u32,
-        path_sample_count: u32,
     ) -> anyhow::Result<Self> {
-        let mut renderer =
-            Self::new_unconfigured(context, window, atlas, width, height, path_sample_count)?;
+        let mut renderer = Self::new_unconfigured(context, window, atlas, width, height)?;
         renderer.reconfigure_surface();
         Ok(renderer)
     }
@@ -2652,7 +2047,6 @@ impl WgpuRenderer {
             atlas,
             width,
             height,
-            0,
             wgpu::TextureFormat::Rgba8Unorm,
             wgpu::CompositeAlphaMode::Opaque,
             wgpu::PresentMode::Fifo,
@@ -2695,11 +2089,11 @@ impl WgpuRenderer {
     /// What this renderer last put on screen: the persistent framebuffer every
     /// frame is composed in before it is copied to the swapchain.
     pub(crate) fn read_back_presented(&self) -> Vec<u8> {
-        match (&self.headless_target, &self.persistent_framebuffer) {
-            (Some(target), _) => self.read_texture_rgba(target),
-            (None, Some(framebuffer)) => self.read_texture_rgba(framebuffer),
-            (None, None) => Vec::new(),
-        }
+        self.read_texture_rgba(
+            self.headless_target
+                .as_ref()
+                .unwrap_or(&self.persistent_framebuffer.texture),
+        )
     }
 
     /// Draw `scene` with a brand-new renderer sharing this one's device and
@@ -2843,7 +2237,6 @@ impl WgpuRenderer {
         atlas: Arc<WgpuAtlas>,
         width: u32,
         height: u32,
-        path_sample_count: u32,
         format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
         present_mode: wgpu::PresentMode,
@@ -2877,8 +2270,8 @@ impl WgpuRenderer {
             ..Default::default()
         });
 
-        let backdrop_blur_sampler = context.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("backdrop_blur_sampler"),
+        let filter_sampler = context.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("filter_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
@@ -2908,57 +2301,15 @@ impl WgpuRenderer {
         let pipelines = WgpuPipelines::new(
             context.as_ref(),
             &surface_configuration,
-            path_sample_count,
             &globals_buffer,
             &color_adjustments_buffer,
         );
 
-        // Create persistent framebuffer for browser-canvas-style blitting
-        let persistent_framebuffer = context.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("persistent_framebuffer"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-
-        let persistent_framebuffer_view =
-            persistent_framebuffer.create_view(&wgpu::TextureViewDescriptor::default());
-
-        // Create backdrop blur texture for capturing framebuffer content
-        let backdrop_blur_texture = context.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("backdrop_blur_texture"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-
-        let backdrop_blur_texture_view =
-            backdrop_blur_texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let (group_textures, group_views) =
-            create_filter_group_textures(&context.device, width, height, format);
+        let persistent_framebuffer = FrameTexture::new(
+            &context.device,
+            &surface_configuration,
+            "persistent_framebuffer",
+        );
 
         let slab_buffers = SlabGpuBuffers::new(
             &context.device,
@@ -2966,7 +2317,7 @@ impl WgpuRenderer {
         );
 
         Self {
-            context: context.clone(),
+            context,
             surface,
             window: None,
             recreates_lost_surface: true,
@@ -2979,18 +2330,14 @@ impl WgpuRenderer {
             atlas,
             atlas_sampler,
             surface_sampler,
-            backdrop_blur_sampler,
             pipelines,
             rendering_parameters: RenderingParameters::from_env(),
-            surface_bind_groups: Mutex::new(HashMap::new()),
-            persistent_framebuffer: Some(persistent_framebuffer),
-            persistent_framebuffer_view: Some(persistent_framebuffer_view),
+            persistent_framebuffer,
             pending_frame_captures: Vec::new(),
             texture_exports: Default::default(),
-            backdrop_blur_texture: Some(backdrop_blur_texture),
-            backdrop_blur_texture_view: Some(backdrop_blur_texture_view),
-            group_textures,
-            group_views,
+            backdrop: None,
+            filter_groups: Vec::new(),
+            filter_sampler,
             slab_registry: SlabRegistry::new(),
             slab_buffers,
             slab_group_cache: SlabGroupCache::default(),
@@ -3619,13 +2966,7 @@ impl WgpuRenderer {
         encoder: &mut wgpu::CommandEncoder,
         captures: Vec<crate::platform::FrameCaptureRequest>,
     ) -> Vec<PendingFrameCapture> {
-        let Some(source) = self
-            .persistent_framebuffer
-            .as_ref()
-            .or(self.headless_target.as_ref())
-        else {
-            return Vec::new();
-        };
+        let source = &self.persistent_framebuffer.texture;
         let source_width = source.width();
         let source_height = source.height();
         let bgra = matches!(
@@ -3767,6 +3108,48 @@ impl WgpuRenderer {
         })
     }
 
+    /// Make the frame-sized textures `scene`'s filters need. Most windows have
+    /// none, and each is as large as the window.
+    fn prepare_filter_textures(&mut self, scene: &Scene) {
+        let new_texture = |label| {
+            FrameTexture::new(&self.context.device, &self.surface_configuration, label)
+        };
+        if self.backdrop.is_none() && !scene.backdrop_filters.is_empty() {
+            self.backdrop = Some(new_texture("backdrop"));
+        }
+        let mut depth = 0usize;
+        for boundary in &scene.filter_boundaries {
+            if boundary.is_start {
+                depth += 1;
+                if depth <= MAX_FILTER_DEPTH && depth > self.filter_groups.len() {
+                    self.filter_groups.push(new_texture("filter_group"));
+                }
+            } else {
+                depth = depth.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Binds what a filter samples.
+    fn filter_source_bind_group(&self, source: &wgpu::TextureView) -> wgpu::BindGroup {
+        self.context
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("filter_source_bind_group"),
+                layout: &self.pipelines.backdrop_texture_bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(source),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.filter_sampler),
+                    },
+                ],
+            })
+    }
+
     /// Encode `scene` into `acquired`, submit and present it.
     pub(crate) fn render(
         &mut self,
@@ -3779,6 +3162,7 @@ impl WgpuRenderer {
             surface_texture,
             frame_texture,
         } = acquired;
+        self.prepare_filter_textures(scene);
         // External surfaces that show a frame they had not shown before.
         let mut surface_frames_shown = 0u32;
         log::trace!("Renderer::draw: starting frame");
@@ -3958,9 +3342,6 @@ impl WgpuRenderer {
                         &self.context.quads_buffer,
                         data.len() as u64,
                         "Quads Buffer",
-                        wgpu::BufferUsages::VERTEX
-                            | wgpu::BufferUsages::COPY_DST
-                            | wgpu::BufferUsages::STORAGE,
                     );
                     self.context
                         .queue
@@ -3973,9 +3354,6 @@ impl WgpuRenderer {
                         &self.context.shadows_buffer,
                         data.len() as u64,
                         "Shadows Buffer",
-                        wgpu::BufferUsages::VERTEX
-                            | wgpu::BufferUsages::COPY_DST
-                            | wgpu::BufferUsages::STORAGE,
                     );
                     self.context
                         .queue
@@ -3988,7 +3366,6 @@ impl WgpuRenderer {
                         &self.context.backdrop_filters_buffer,
                         data.len() as u64,
                         "Backdrop Filters Buffer",
-                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                     );
                     self.context.queue.write_buffer(
                         &self.context.backdrop_filters_buffer.lock(),
@@ -4003,9 +3380,6 @@ impl WgpuRenderer {
                         &self.context.underlines_buffer,
                         data.len() as u64,
                         "Underlines Buffer",
-                        wgpu::BufferUsages::VERTEX
-                            | wgpu::BufferUsages::COPY_DST
-                            | wgpu::BufferUsages::STORAGE,
                     );
                     self.context.queue.write_buffer(
                         &self.context.underlines_buffer.lock(),
@@ -4020,9 +3394,6 @@ impl WgpuRenderer {
                         &self.context.mono_sprites_buffer,
                         data.len() as u64,
                         "Monosprites Buffer",
-                        wgpu::BufferUsages::VERTEX
-                            | wgpu::BufferUsages::COPY_DST
-                            | wgpu::BufferUsages::STORAGE,
                     );
                     self.context.queue.write_buffer(
                         &self.context.mono_sprites_buffer.lock(),
@@ -4037,9 +3408,6 @@ impl WgpuRenderer {
                         &self.context.poly_sprites_buffer,
                         data.len() as u64,
                         "Poly Sprites Buffer",
-                        wgpu::BufferUsages::VERTEX
-                            | wgpu::BufferUsages::COPY_DST
-                            | wgpu::BufferUsages::STORAGE,
                     );
                     self.context.queue.write_buffer(
                         &self.context.poly_sprites_buffer.lock(),
@@ -4072,7 +3440,6 @@ impl WgpuRenderer {
                         &self.context.paths_vertices_buffer,
                         data.len() as u64,
                         "Path Vertices Buffer",
-                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                     );
                     self.context.queue.write_buffer(
                         &self.context.paths_vertices_buffer.lock(),
@@ -4174,25 +3541,10 @@ impl WgpuRenderer {
                     }],
                 });
 
-        let backdrop_texture_bind_group =
-            self.context
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("backdrop_texture_bind_group"),
-                    layout: &self.pipelines.backdrop_texture_bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(
-                                self.backdrop_blur_texture_view.as_ref().unwrap(),
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&self.backdrop_blur_sampler),
-                        },
-                    ],
-                });
+        let backdrop_texture_bind_group = self
+            .backdrop
+            .as_ref()
+            .map(|backdrop| self.filter_source_bind_group(&backdrop.view));
 
         let underlines_bind_group =
             self.context
@@ -4267,10 +3619,7 @@ impl WgpuRenderer {
             let mut pass = command_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: self
-                        .persistent_framebuffer_view
-                        .as_ref()
-                        .expect("persistent framebuffer view must exist"),
+                    view: &self.persistent_framebuffer.view,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -4296,7 +3645,7 @@ impl WgpuRenderer {
             let mut paths_vertex_offset: u32 = 0;
 
             // Stack of active content-filter groups. Each entry pairs the group's
-            // `FilterBoundary` start marker with the `group_textures`/`group_views`
+            // `FilterBoundary` start marker with the `filter_groups`
             // slot its content is being rendered into (`None` if the group exceeded
             // `MAX_FILTER_DEPTH` and is being painted inline, unisolated).
             let mut filter_stack: Vec<(FilterBoundary, Option<usize>)> = Vec::new();
@@ -4391,10 +3740,12 @@ impl WgpuRenderer {
                                         label: Some("main"),
                                         color_attachments: &[Some(
                                             wgpu::RenderPassColorAttachment {
-                                                view: self
-                                                    .persistent_framebuffer_view
-                                                    .as_ref()
-                                                    .expect("framebuffer exists during draw"),
+                                                view: &paint_target(
+                                                    &self.persistent_framebuffer,
+                                                    &self.filter_groups,
+                                                    &filter_stack,
+                                                )
+                                                .view,
                                                 ops: wgpu::Operations {
                                                     load: wgpu::LoadOp::Load,
                                                     store: wgpu::StoreOp::Store,
@@ -4542,10 +3893,12 @@ impl WgpuRenderer {
                                 &wgpu::RenderPassDescriptor {
                                     label: Some("main"),
                                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                        view: self
-                                            .persistent_framebuffer_view
-                                            .as_ref()
-                                            .expect("framebuffer exists during draw"),
+                                        view: &paint_target(
+                                                    &self.persistent_framebuffer,
+                                                    &self.filter_groups,
+                                                    &filter_stack,
+                                                )
+                                                .view,
                                         ops: wgpu::Operations {
                                             load: wgpu::LoadOp::Load,
                                             store: wgpu::StoreOp::Store,
@@ -4780,21 +4133,17 @@ impl WgpuRenderer {
                         // End the current render pass to copy texture
                         drop(pass);
 
-                        // Copy surface texture to backdrop_blur_texture for sampling
-                        if let Some(ref blur_texture) = self.backdrop_blur_texture {
-                            // Use actual surface texture size (may differ from configured size)
-                            let surface_size = frame_texture.size();
-
-                            // Only copy if sizes match (otherwise skip to avoid validation error)
-                            if surface_size.width == blur_texture.width()
-                                && surface_size.height == blur_texture.height()
-                            {
-                                command_encoder.copy_texture_to_texture(
-                                    frame_texture.as_image_copy(),
-                                    blur_texture.as_image_copy(),
-                                    surface_size,
-                                );
-                            }
+                        let target = paint_target(
+                            &self.persistent_framebuffer,
+                            &self.filter_groups,
+                            &filter_stack,
+                        );
+                        if let Some(backdrop) = &self.backdrop {
+                            command_encoder.copy_texture_to_texture(
+                                target.texture.as_image_copy(),
+                                backdrop.texture.as_image_copy(),
+                                target.texture.size(),
+                            );
                         }
 
                         // Begin new render pass with Load to preserve existing content
@@ -4806,8 +4155,7 @@ impl WgpuRenderer {
                         pass = command_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("main_resumed"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &frame_texture
-                                    .create_view(&wgpu::TextureViewDescriptor::default()),
+                                view: &target.view,
                                 ops: wgpu::Operations {
                                     load: wgpu::LoadOp::Load,
                                     store: wgpu::StoreOp::Store,
@@ -4834,7 +4182,7 @@ impl WgpuRenderer {
                         pass.set_pipeline(&self.pipelines.backdrop_filters_pipeline);
                         pass.set_bind_group(0, &self.pipelines.globals_bind_group, &[]);
                         pass.set_bind_group(1, &backdrop_filters_bind_group, &[]);
-                        pass.set_bind_group(2, &backdrop_texture_bind_group, &[]);
+                        pass.set_bind_group(2, backdrop_texture_bind_group.as_ref(), &[]);
                         pass.draw(
                             0..4,
                             backdrop_filters_first_instance..backdrop_filters_first_instance + count,
@@ -4862,7 +4210,7 @@ impl WgpuRenderer {
 
                         if boundary.is_start {
                             let depth = filter_stack.len();
-                            if depth >= self.group_textures.len() {
+                            if depth >= self.filter_groups.len() {
                                 // Exceeded the supported nesting depth: paint the group's
                                 // content inline (unisolated/unblurred) rather than dropping it.
                                 filter_stack.push((boundary, None));
@@ -4877,7 +4225,7 @@ impl WgpuRenderer {
                                 pass = command_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                                     label: Some("filter_group"),
                                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                        view: &self.group_views[depth],
+                                        view: &self.filter_groups[depth].view,
                                         ops: wgpu::Operations {
                                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                                             store: wgpu::StoreOp::Store,
@@ -4913,15 +4261,14 @@ impl WgpuRenderer {
                             };
 
                             // End the group's pass: its content is now baked into
-                            // `group_textures[depth]`.
+                            // `filter_groups[depth]`.
                             drop(pass);
 
-                            let surface_view = frame_texture
-                                .create_view(&wgpu::TextureViewDescriptor::default());
-                            let parent_view: &wgpu::TextureView = match filter_stack.last() {
-                                Some((_, Some(parent_depth))) => &self.group_views[*parent_depth],
-                                _ => &surface_view,
-                            };
+                            let parent = paint_target(
+                                &self.persistent_framebuffer,
+                                &self.filter_groups,
+                                &filter_stack,
+                            );
 
                             #[cfg(feature = "flamegraph")]
                             let flamegraph_filter_group_resumed_pass = self.reserve_gpu_timestamps(
@@ -4931,7 +4278,7 @@ impl WgpuRenderer {
                             pass = command_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                                 label: Some("filter_group_resumed"),
                                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                    view: parent_view,
+                                    view: &parent.view,
                                     ops: wgpu::Operations {
                                         load: wgpu::LoadOp::Load,
                                         store: wgpu::StoreOp::Store,
@@ -4991,26 +4338,8 @@ impl WgpuRenderer {
                                     }],
                                 },
                             );
-                            let composite_texture_bind_group = self.context.device.create_bind_group(
-                                &wgpu::BindGroupDescriptor {
-                                    label: Some("filter_group_texture_bind_group"),
-                                    layout: &self.pipelines.backdrop_texture_bind_group_layout,
-                                    entries: &[
-                                        wgpu::BindGroupEntry {
-                                            binding: 0,
-                                            resource: wgpu::BindingResource::TextureView(
-                                                &self.group_views[depth],
-                                            ),
-                                        },
-                                        wgpu::BindGroupEntry {
-                                            binding: 1,
-                                            resource: wgpu::BindingResource::Sampler(
-                                                &self.backdrop_blur_sampler,
-                                            ),
-                                        },
-                                    ],
-                                },
-                            );
+                            let composite_texture_bind_group =
+                                self.filter_source_bind_group(&self.filter_groups[depth].view);
 
                             pass.set_pipeline(&self.pipelines.backdrop_filters_pipeline);
                             pass.set_bind_group(0, &self.pipelines.globals_bind_group, &[]);
@@ -5339,38 +4668,26 @@ impl WgpuRenderer {
             }
         }
 
-        let pending_exports = match &self.persistent_framebuffer {
-            Some(frame) => self.texture_exports.record(&self.context.device, &mut command_encoder, frame),
-            None => Vec::new(),
-        };
+        let pending_exports = self.texture_exports.record(
+            &self.context.device,
+            &mut command_encoder,
+            &self.persistent_framebuffer.texture,
+        );
 
-        // Blit persistent framebuffer to swapchain
-        if let Some(ref persistent_framebuffer) = self.persistent_framebuffer {
-            // The acquired image can still have the size from before a resize
-            // while the configuration already has the new one: copy only what
-            // both textures hold, or the copy fails validation.
-            let extent = common_copy_extent(
-                self.surface_configuration.width,
-                self.surface_configuration.height,
-                persistent_framebuffer.size(),
-                frame_texture.size(),
-            );
-            command_encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: persistent_framebuffer,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: &frame_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                extent,
-            );
-        }
+        // The acquired image can still have the size from before a resize
+        // while the configuration already has the new one: copy only what
+        // both textures hold, or the copy fails validation.
+        let extent = common_copy_extent(
+            self.surface_configuration.width,
+            self.surface_configuration.height,
+            self.persistent_framebuffer.texture.size(),
+            frame_texture.size(),
+        );
+        command_encoder.copy_texture_to_texture(
+            self.persistent_framebuffer.texture.as_image_copy(),
+            frame_texture.as_image_copy(),
+            extent,
+        );
 
         // Close out the GpuSubmitPresent bracket and record the resolve +
         // resolve-to-staging copy for this frame's generation, before the
@@ -5479,10 +4796,6 @@ impl WgpuRenderer {
         log::trace!("Renderer::draw: frame complete");
     }
 
-    /// A no-op: the UI's keep-alive present after input with nothing to draw.
-    /// Deleted with the UI-side keep-alive (`UI_COMPOSITOR_DESIGN.md`, step 6).
-    pub fn present_framebuffer_only(&self) {}
-
     /// Follow the process-wide "uncapped presentation" switch (see
     /// `render_stats::set_uncapped_presentation`): swap vsync `Fifo` for the best
     /// non-vsync mode the surface supports while a profiling recording has the
@@ -5513,72 +4826,13 @@ impl WgpuRenderer {
             self.headless_target = Some(self.create_headless_target());
         }
 
-        // Recreate persistent framebuffer at new size
-        let persistent_framebuffer = self
-            .context
-            .device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("persistent_framebuffer"),
-                size: wgpu::Extent3d {
-                    width: self.surface_configuration.width,
-                    height: self.surface_configuration.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: self.surface_configuration.format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-
-        let persistent_framebuffer_view =
-            persistent_framebuffer.create_view(&wgpu::TextureViewDescriptor::default());
-
-        self.persistent_framebuffer = Some(persistent_framebuffer);
-        self.persistent_framebuffer_view = Some(persistent_framebuffer_view);
-
-        // Recreate backdrop blur capture texture at the new size so that
-        // copy_texture_to_texture doesn't silently skip due to a size mismatch.
-        let backdrop_blur_texture = self
-            .context
-            .device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("backdrop_blur_texture"),
-                size: wgpu::Extent3d {
-                    width: self.surface_configuration.width,
-                    height: self.surface_configuration.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: self.surface_configuration.format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-        let backdrop_blur_texture_view =
-            backdrop_blur_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.backdrop_blur_texture = Some(backdrop_blur_texture);
-        self.backdrop_blur_texture_view = Some(backdrop_blur_texture_view);
-
-        // Recreate the content-filter group textures at the new size so they stay
-        // pixel-aligned with the surface (group composites sample using
-        // `pixel_position / globals.viewport_size` UVs, just like backdrop blur).
-        let (group_textures, group_views) = create_filter_group_textures(
+        self.persistent_framebuffer = FrameTexture::new(
             &self.context.device,
-            self.surface_configuration.width,
-            self.surface_configuration.height,
-            self.surface_configuration.format,
+            &self.surface_configuration,
+            "persistent_framebuffer",
         );
-        self.group_textures = group_textures;
-        self.group_views = group_views;
+        self.backdrop = None;
+        self.filter_groups.clear();
 
         // Layer textures (#96) are sized to their layer's buffer extent, not
         // the surface, so they survive a resize — but their content was
@@ -5899,6 +5153,10 @@ impl Drop for WgpuRenderer {
 #[cfg(test)]
 #[path = "renderer_slab_tests.rs"]
 mod slab_tests;
+
+#[cfg(test)]
+#[path = "renderer_filter_tests.rs"]
+mod filter_tests;
 
 #[cfg(test)]
 mod legacy_upload_tests {

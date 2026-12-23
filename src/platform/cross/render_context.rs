@@ -443,74 +443,26 @@ impl WgpuContext {
         #[cfg(not(feature = "flamegraph"))]
         let deep_capture_readback = wgpu::BufferUsages::empty();
 
-        let quads_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Quads Buffer"),
-            size: 8 * 1024 * 1024,
-            usage: wgpu::BufferUsages::VERTEX
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::STORAGE
-                | deep_capture_readback,
-            mapped_at_creation: false,
-        });
-
-        let mono_sprites_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Monosprites Buffer"),
-            size: 8 * 1024 * 1024,
-            usage: wgpu::BufferUsages::VERTEX
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::STORAGE
-                | deep_capture_readback,
-            mapped_at_creation: false,
-        });
-
-        let shadows_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Shadows Buffer"),
-            size: 8 * 1024 * 1024,
-            usage: wgpu::BufferUsages::VERTEX
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::STORAGE
-                | deep_capture_readback,
-            mapped_at_creation: false,
-        });
-
-        let backdrop_filters_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Backdrop Filters Buffer"),
-            size: 8 * 1024 * 1024,
-            usage: wgpu::BufferUsages::VERTEX
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::STORAGE
-                | deep_capture_readback,
-            mapped_at_creation: false,
-        });
-
-        let underlines_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Underlines Buffer"),
-            size: 8 * 1024 * 1024,
-            usage: wgpu::BufferUsages::VERTEX
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::STORAGE
-                | deep_capture_readback,
-            mapped_at_creation: false,
-        });
-
-        let poly_sprites_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Poly Sprites Buffer"),
-            size: 8 * 1024 * 1024,
-            usage: wgpu::BufferUsages::VERTEX
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::STORAGE
-                | deep_capture_readback,
-            mapped_at_creation: false,
-        });
-
-        let paths_vertices_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Path Vertices Buffer"),
-            size: 8 * 1024 * 1024,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | deep_capture_readback,
-            mapped_at_creation: false,
-        });
+        // Small, because `ensure_buffer_size` grows them: most windows draw
+        // nearly everything from layer slabs, and some of these stay empty.
+        let instance_buffer = |label| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: 64 * 1024,
+                usage: wgpu::BufferUsages::VERTEX
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::STORAGE
+                    | deep_capture_readback,
+                mapped_at_creation: false,
+            })
+        };
+        let quads_buffer = instance_buffer("Quads Buffer");
+        let mono_sprites_buffer = instance_buffer("Monosprites Buffer");
+        let shadows_buffer = instance_buffer("Shadows Buffer");
+        let backdrop_filters_buffer = instance_buffer("Backdrop Filters Buffer");
+        let underlines_buffer = instance_buffer("Underlines Buffer");
+        let poly_sprites_buffer = instance_buffer("Poly Sprites Buffer");
+        let paths_vertices_buffer = instance_buffer("Path Vertices Buffer");
 
         Ok(Self {
             adapter,
@@ -626,17 +578,16 @@ pub(super) fn ensure_buffer_size(
     buffer: &Mutex<wgpu::Buffer>,
     required_size: u64,
     label: &str,
-    usage: wgpu::BufferUsages,
 ) {
     let mut buffer_guard = buffer.lock();
     let current_size = buffer_guard.size();
     if current_size < required_size {
         // Recreate buffer with new size (add some headroom to avoid frequent reallocations)
-        let new_size = (required_size * 3 / 2).max(required_size + 1024 * 1024);
+        let new_size = (required_size * 3 / 2).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
         *buffer_guard = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: new_size,
-            usage,
+            usage: buffer_guard.usage(),
             mapped_at_creation: false,
         });
     }

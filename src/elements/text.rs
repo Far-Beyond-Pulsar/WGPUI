@@ -38,8 +38,7 @@ impl Element for &'static str {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut state = TextLayout::default();
-        let diff_key = self.diff_key(window);
-        let layout_id = state.layout(SharedString::from(*self), None, diff_key.as_deref(), window, cx);
+        let layout_id = state.layout(SharedString::from(*self), None, window, cx);
         (layout_id, state)
     }
 
@@ -112,8 +111,7 @@ impl Element for SharedString {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut state = TextLayout::default();
-        let diff_key = self.diff_key(window);
-        let layout_id = state.layout(self.clone(), None, diff_key.as_deref(), window, cx);
+        let layout_id = state.layout(self.clone(), None, window, cx);
         (layout_id, state)
     }
 
@@ -323,11 +321,7 @@ impl Element for StyledText {
             })
         });
 
-        // `StyledText` does not implement `Element::diff_key` (out of scope
-        // for #92 — highlight ranges are not covered by `TextDiffKey`), so
-        // `None` here — never eligible for #93 reuse — is simply correct,
-        // not a shortcut around computing something.
-        let layout_id = self.layout.layout(self.text.clone(), runs, None, window, cx);
+        let layout_id = self.layout.layout(self.text.clone(), runs, window, cx);
         (layout_id, ())
     }
 
@@ -384,7 +378,6 @@ impl TextLayout {
         &mut self,
         text: SharedString,
         runs: Option<Vec<TextRun>>,
-        diff_key: Option<&dyn ReconcileKey>,
         window: &mut Window,
         _: &mut App,
     ) -> LayoutId {
@@ -400,7 +393,7 @@ impl TextLayout {
             vec![text_style.to_run(text.len())]
         };
         let element_state = self.clone();
-        window.request_measured_layout_or_reuse(diff_key, Default::default(), self, {
+        window.request_measured_layout(Default::default(), {
             move |known_dimensions, available_space, window, cx| {
                 let wrap_width = if text_style.white_space == WhiteSpace::Normal {
                     known_dimensions.width.or(match available_space.width {
@@ -438,14 +431,14 @@ impl TextLayout {
                 }
                 crate::render_stats::count("text: measure reshaped");
 
-                let mut line_wrapper = cx.text_system().line_wrapper(
-                    text_style.font(),
-                    font_size,
-                    text_style.letter_spacing,
-                );
                 let (text, runs) = if let Some(truncate_width) = truncate_width {
                     let _truncate_scope =
                         crate::render_stats::scope_stats_only("text: truncate_line");
+                    let mut line_wrapper = cx.text_system().line_wrapper(
+                        text_style.font(),
+                        font_size,
+                        text_style.letter_spacing,
+                    );
                     line_wrapper.truncate_line(
                         text.clone(),
                         truncate_width,
@@ -875,20 +868,20 @@ impl Element for InteractiveText {
                                     }
 
                                     mouse_down.take();
-                                    window.refresh();
+                                    cx.notify(current_view);
                                 }
                             },
                         );
                     } else {
                         let hitbox = hitbox.clone();
-                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                             if phase == DispatchPhase::Bubble
                                 && hitbox.is_hovered(window)
                                 && let Ok(mouse_down_index) =
                                     text_layout.index_for_position(event.position)
                             {
                                 mouse_down.set(Some(mouse_down_index));
-                                window.refresh();
+                                cx.notify(current_view);
                             }
                         });
                     }
@@ -928,16 +921,15 @@ impl Element for InteractiveText {
                         }
                     });
 
-                    // Use bounds instead of testing hitbox since this is called during prepaint.
                     let check_is_hovered_during_prepaint = Rc::new({
-                        let source_bounds = hitbox.bounds;
+                        let hitbox = hitbox.clone();
                         let text_layout = text_layout.clone();
                         let pending_mouse_down = interactive_state.mouse_down_index.clone();
                         move |window: &Window| {
                             text_layout
                                 .index_for_position(window.mouse_position())
                                 .is_ok()
-                                && source_bounds.contains(&window.mouse_position())
+                                && window.is_hovered_in_next_frame(&hitbox)
                                 && pending_mouse_down.get().is_none()
                         }
                     });

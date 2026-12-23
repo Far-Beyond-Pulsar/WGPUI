@@ -12,6 +12,7 @@ use crate::{
     ResizeEdge, Size, WgpuSurfaceHandle, WindowAppearance, WindowBackgroundAppearance,
     WindowBounds,
 };
+use anyhow::Context as _;
 use std::{
     cell::{Cell, OnceCell, RefCell},
     sync::Arc,
@@ -73,16 +74,14 @@ pub(crate) struct CrossWindowState {
     pub(crate) is_hovered: Cell<bool>,
     pub(crate) resize_detector: ResizeDetector,
     pub(crate) app_id: RefCell<Option<String>>,
-    /// Last time `about_to_wait`'s idle loop asked this window to redraw.
-    /// `None` means never — always due. See `about_to_wait`'s doc comment:
-    /// `request_redraw()` wakes the event loop on its own, so throttling the
-    /// *rate winit is told about* (rather than `ControlFlow`, which a
-    /// self-triggered redraw request bypasses) is what actually bounds idle
-    /// CPU use.
-    pub(crate) last_idle_redraw_requested_at: Cell<Option<crate::time_ext::Instant>>,
+    /// Last time `about_to_wait` asked this window to redraw; `None` means
+    /// never. It bounds how often a window that keeps wanting frames is asked.
+    pub(crate) last_redraw_requested_at: Cell<Option<crate::time_ext::Instant>>,
     /// IME state is tracked as a composition lifecycle, not inferred from
     /// nearby keyboard events or an event-count window.
     pub(crate) ime_composition: Cell<ImeCompositionState>,
+    /// What winit was last told, so a frame does not tell it again.
+    ime_allowed: Cell<bool>,
 }
 
 #[derive(Default)]
@@ -90,6 +89,7 @@ pub(crate) struct Callbacks {
     pub(crate) on_accessibility_request:
         Cell<Option<Box<dyn FnMut(crate::accessibility::AccessibilityRequest)>>>,
     pub(crate) on_request_frame: Cell<Option<Box<dyn FnMut(crate::RequestFrameOptions)>>>,
+    pub(crate) on_frame_wanted: Cell<Option<Box<dyn FnMut() -> bool>>>,
     pub(crate) on_input:
         Cell<Option<Box<dyn FnMut(crate::PlatformInput) -> crate::DispatchEventResult>>>,
     pub(crate) on_active_status_change: Cell<Option<Box<dyn FnMut(bool)>>>,
@@ -132,7 +132,7 @@ impl CrossWindow {
             wgpu_context: RefCell::new(wgpu_context.clone()),
             compositor,
             compositor_key,
-            sprite_atlas: Arc::new(WgpuAtlas::new(wgpu_context.clone())),
+            sprite_atlas: Arc::new(WgpuAtlas::new(wgpu_context)),
             event_loop_proxy,
             state: CrossWindowState::default(),
             force_next_draw: Cell::new(false),
@@ -150,9 +150,9 @@ impl CrossWindow {
         let window = self.window().clone();
         let atlas = self.0.sprite_atlas.clone();
         if self.0.compositor.is_threaded() {
-            WgpuRenderer::new_unconfigured(context, window, atlas, width, height, 4)
+            WgpuRenderer::new_unconfigured(context, window, atlas, width, height)
         } else {
-            WgpuRenderer::new(context, window, atlas, width, height, 4)
+            WgpuRenderer::new(context, window, atlas, width, height)
         }
     }
 
@@ -161,6 +161,30 @@ impl CrossWindow {
     pub(crate) fn force_render(&self) -> bool {
         self.0.force_next_draw.get()
             || self.0.compositor.needs_full_redraw(self.0.compositor_key)
+    }
+
+    /// Whether a frame would do anything: the window asked for one, or the
+    /// renderer could not finish the last. Never for a window with no area,
+    /// whose redraws are dropped; it is redrawn when it gets its size back.
+    pub(crate) fn wants_frame(&self) -> bool {
+        let size = self.window().inner_size();
+        if size.width == 0 || size.height == 0 {
+            return false;
+        }
+        let mut wanted = self.force_render();
+        self.0
+            .state
+            .callbacks
+            .invoke_mut(&self.0.state.callbacks.on_frame_wanted, |callback| {
+                wanted |= callback();
+            });
+        wanted
+    }
+
+    pub(crate) fn set_ime_allowed(&self, allowed: bool) {
+        if self.0.state.ime_allowed.replace(allowed) != allowed {
+            self.window().set_ime_allowed(allowed);
+        }
     }
 
     /// Whether the window may build a frame now (credit pacing).
@@ -245,6 +269,14 @@ impl CrossWindow {
         }
     }
 
+    /// Whether a touchpad gesture or its coast is running, and so
+    /// [`Self::dispatch_touchpad`] has to be called at the frame rate.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn touchpad_active(&self) -> bool {
+        let touchpad = self.0.touchpad.borrow();
+        touchpad.as_ref().is_some_and(|touchpad| touchpad.is_active())
+    }
+
     /// Deliver what the touchpad did since the last call, as scroll events.
     #[cfg(target_os = "windows")]
     pub(crate) fn dispatch_touchpad(&self, modifiers: Modifiers) {
@@ -291,7 +323,7 @@ impl CrossWindow {
         }
     }
 
-    pub(crate) fn initialize(&self, winit_window: winit::window::Window) {
+    pub(crate) fn initialize(&self, winit_window: winit::window::Window) -> anyhow::Result<()> {
         let initial_size = winit_window.inner_size();
 
         #[cfg(target_os = "windows")]
@@ -337,9 +369,10 @@ impl CrossWindow {
                 Err(error) if context.is_lost() => {
                     log::error!("No renderer on the lost GPU device: {error:#}")
                 }
-                Err(error) => panic!("Failed to create renderer: {error:#}"),
+                Err(error) => return Err(error.context("no renderer for the window")),
             }
         }
+        Ok(())
     }
 
     /// Give the window's compositor target `renderer` (and its swapchain),
@@ -706,6 +739,10 @@ impl PlatformWindow for CrossWindow {
         self.0.state.callbacks.on_request_frame.set(Some(callback));
     }
 
+    fn on_frame_wanted(&self, callback: Box<dyn FnMut() -> bool>) {
+        self.0.state.callbacks.on_frame_wanted.set(Some(callback));
+    }
+
     fn on_input(
         &self,
         callback: Box<dyn FnMut(crate::PlatformInput) -> crate::DispatchEventResult>,
@@ -821,17 +858,13 @@ impl PlatformWindow for CrossWindow {
         self.0.compositor.take_requests(self.0.compositor_key)
     }
 
-    fn present_framebuffer_only(&self) {
-        self.with_compositor(|target| target.renderer().present_framebuffer_only());
-    }
-
     fn completed_frame(&self) {
         // Input handlers are rebuilt during painting. Synchronize IME here so
         // temporary take_input_handler() calls during key dispatch do not
         // spuriously toggle IME state.
         let ime_allowed =
             self.window().has_focus() && self.0.state.input_handler.borrow().is_some();
-        self.window().set_ime_allowed(ime_allowed);
+        self.set_ime_allowed(ime_allowed);
     }
 
     fn create_wgpu_surface(

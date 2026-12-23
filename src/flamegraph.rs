@@ -444,7 +444,7 @@ pub struct Capture {
     /// that took the full compositor draw path (`Window::draw` +
     /// `Window::present`). Session-wide rather than ring-buffer-windowed,
     /// unlike everything in `counter_summary`'s per-frame aggregates: a
-    /// fast-path present (`Window::present_framebuffer_only`) never opens a
+    /// fast-path present (the previous scene presented again) never opens a
     /// `FrameCapture` at all (there is no compositor work to attribute spans
     /// or counters to), so this ratio can't be recovered from the ring
     /// buffer after the fact the way the other stats can. See

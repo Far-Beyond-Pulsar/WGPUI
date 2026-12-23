@@ -14,7 +14,7 @@ use crate::{
     DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult, Font, FontId, FontMetrics, FontRun,
     ForegroundExecutor, GlyphId, GpuSpecs, ImageSource, Keymap, LineLayout, Pixels, PlatformInput,
     Point, Priority, RealtimePriority, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Scene, ShapedGlyph, ShapedRun, SharedString, Size, SvgRenderer,
+    RenderSvgParams, ShapedGlyph, ShapedRun, SharedString, Size, SvgRenderer,
     SystemWindowTab, Task, TaskLabel, Window, WindowControlArea,
     hash, point, px, size,
 };
@@ -25,7 +25,6 @@ use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder as _, Frame};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use schemars::JsonSchema;
-use seahash::SeaHasher;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -99,16 +98,6 @@ pub(crate) trait Platform: 'static {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>>;
-
-    fn attach_window(
-        &self,
-        _handle: AnyWindowHandle,
-        _external_handle: ExternalWindowHandle,
-    ) -> anyhow::Result<Box<dyn PlatformWindow>> {
-        Err(anyhow::anyhow!(
-            "External window mode not supported on this platform"
-        ))
-    }
 
     /// Returns the appearance of the application's windows.
     fn window_appearance(&self) -> WindowAppearance;
@@ -346,7 +335,6 @@ impl Tiling {
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(crate) struct RequestFrameOptions {
-    pub(crate) require_presentation: bool,
     /// Force refresh of all rendering states when true
     pub(crate) force_render: bool,
     /// The compositor took the last frame: a new one may be built. `false`
@@ -424,6 +412,10 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn update_accessibility(&self, _tree: &mut dyn FnMut() -> native_accesskit::TreeUpdate) {}
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>);
+    /// Asks the window whether it has anything to do in a frame. A platform
+    /// that schedules frames itself must ask after running application code,
+    /// before it sleeps: marking a window dirty does not wake the platform.
+    fn on_frame_wanted(&self, _callback: Box<dyn FnMut() -> bool>) {}
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>);
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>);
     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>);
@@ -449,7 +441,6 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn composite_surface_frames(&self) -> bool {
         false
     }
-    fn present_framebuffer_only(&self);
     fn completed_frame(&self) {}
 
     /// Frame snapshot (`WGPUI_FRAME_SNAPSHOT`): what the renderer last put on
@@ -881,12 +872,6 @@ impl<T> ops::Index<usize> for AtlasTextureList<T> {
 }
 
 impl<T> AtlasTextureList<T> {
-    #[allow(unused)]
-    fn drain(&mut self) -> std::vec::Drain<'_, Option<T>> {
-        self.free_list.clear();
-        self.textures.drain(..)
-    }
-
     #[allow(dead_code)]
     fn iter_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut T> {
         self.textures.iter_mut().flatten()
@@ -1531,11 +1516,6 @@ impl PromptButton {
         PromptButton::Cancel(label.into())
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn is_cancel(&self) -> bool {
-        matches!(self, PromptButton::Cancel(_))
-    }
-
     /// Returns the label of the button
     pub fn label(&self) -> &SharedString {
         match self {
@@ -1997,11 +1977,6 @@ impl ClipboardString {
         self.text
     }
 
-    pub(crate) fn text_hash(text: &str) -> u64 {
-        let mut hasher = SeaHasher::new();
-        text.hash(&mut hasher);
-        hasher.finish()
-    }
 }
 
 impl From<String> for ClipboardString {
@@ -2010,15 +1985,3 @@ impl From<String> for ClipboardString {
     }
 }
 
-/// Wrapper for an external window to render to and receive events - not managed by gpui.
-#[derive(Debug, Clone)]
-pub struct ExternalWindowHandle {
-    /// External window handle.
-    pub handle: raw_window_handle::RawWindowHandle,
-    /// Bounds of the target surface
-    pub bounds: Bounds<Pixels>,
-    /// External window scale factor.
-    pub scale_factor: f32,
-    /// Type-erased surface handle.
-    pub surface_handle: Option<*mut std::ffi::c_void>,
-}

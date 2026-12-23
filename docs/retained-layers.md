@@ -1,7 +1,9 @@
 # Retained Rendering for wgpui
 
-Status: proposal. Supersedes the earlier eight-proposal performance plan and the
-first draft of this document.
+Status: the original design, kept for its reasoning. Retained layers
+(`src/layer.rs`) and the GPU slabs they draw from (`src/platform/cross/slab.rs`,
+`slab_gpu.rs`) are built. "Today" below means before them, so the code, not this
+document, says what a frame does now.
 
 wgpui is an immediate-mode renderer with a bolted-on view cache. This proposes
 converting it to a retained-mode renderer with an immediate-mode *API* — the
@@ -277,14 +279,11 @@ too — the closure captures the **instance id** and resolves live state at
 measure time instead of closing over a snapshot. Staleness becomes
 unrepresentable rather than merely avoided.
 
-> **As shipped (phase 8, #93):** the closure still captures content directly,
-> not an instance id — reuse is offered to `request_measured_layout_or_reuse`
-> only when `diff_key` has already proven the content that closure captured
-> is still current, so there is nothing for it to become stale *against*.
-> Capturing an instance id and resolving live state at measure time would
-> additionally cover content that changes *independent of* reconciliation
-> (none does, today) — a strictly more general mechanism than this phase
-> needed, left for if that stops being true.
+> **Removed (phase 8, #93):** this shipped and never reused a node: layout
+> pushes an instance-path segment at every `div`, prepaint only inside a layer,
+> so the two `InstanceKey`s disagreed whenever a `div` sat above the layer. The
+> fingerprints it computed on every frame cost up to two thirds of the layout
+> time of a deep tree. A retained node tree is the replacement.
 
 ### 2.6 Honest accounting
 
@@ -751,7 +750,7 @@ Counters: `occlusion: layers culled`, `occlusion: layers deferred-dirty`,
 | **5** | Layer-relative hitboxes + point-transform hit testing (§5.2). | Differential hit-test test passes at arbitrary transforms. |
 | **6** | **Layer-tier occlusion culling** (§8.1): opaque-layer classification (§8.3), front-to-back sweep, skip draws, `deferred_dirty` for occluded dirty layers. Cull at draw time (§8.2). `WGPUI_OCCLUSION=validate`. | With a modal open, the layers behind it issue no draws and re-render zero times while notifying. Validate mode reports no divergence over a scripted UI walk. |
 | **7** | `ElementInstance` + `Element::diff_key` with the conservative default (`None`). Migrated `Div`, `SharedString`/`&str`, `Svg`; `Img` deliberately not migrated (its rendered output depends on per-element async-loading/animation state a `&self`-only `diff_key` cannot observe safely — see `img.rs`'s note on `impl Element for Img`). Implemented as `Element::diff_key(&self, window: &Window) -> Option<Box<dyn ReconcileKey>>` rather than the `reconcile(&mut self, new: Self) -> Invalidation` sketched in §2.3 — comparison happens against a small owned fingerprint (`ReconcileKey`), not the live description, which sidesteps having to retain arena-allocated children across the frame boundary (see `instance.rs`'s module doc). `InstanceKey` is address-by-path like `LayerKey`, not the `{parent, slot, type_id}` triple sketched in §2.2 — type mismatches are caught by a failed downcast inside `ReconcileKey::compare` instead. Scoped to content inside a `.layer()` subtree only, and skips `prepaint`/`paint` only — `request_layout` (and Taffy node creation) still runs unconditionally every frame; see §2.5, still phase 8's job. | Inside a re-rendering (non-composited) layer, a child whose `diff_key` compares unchanged skips `prepaint`/`paint` entirely — tested directly in `window.rs`'s `an_unchanged_child_inside_a_re_rendering_layer_skips_paint`. `WGPUI_INSTANCES=0` reproduces the exact pre-#92 behaviour (`disabling_instances_rebuilds_every_child_on_every_notify`). |
-| **8** | Persistent Taffy: `ElementInstance` retains `layout: LayoutId` for `Div`, `Svg` and (`SharedString`/`&str`, via `request_measured_layout_or_reuse`) `Text`; `Window::request_layout_or_reuse` reuses a retained node outright — no `set_style`/`set_children` incremental patching in this phase, since the recursive `diff_key` check (fixed alongside this phase, see `fix/div-diff-key-recursion`) already proves the whole subtree's `LAYOUT` axis is clean before reuse is offered at all. `TaffyLayoutEngine::clear()` is replaced by `end_frame()`, a touched-this-frame sweep rather than a root-reachability walk — sound because `request_layout` is never skipped at the Rust level (§2.6), so every live node is touched by *something* every frame, reused or freshly created. `WGPUI_PERSISTENT_LAYOUT=0` reverts to `clear()`. `StyledText` and `Img` are not migrated (`StyledText` has no `diff_key`; `Img`'s absence of one is phase 7's own, see `img.rs`). | `clear()` no longer called with the switch on; an unchanged reconciled child keeps the *same* `LayoutId` across frames (not merely an equal one — see `window.rs`'s `an_unchanged_reconciled_child_keeps_its_taffy_node`); live node count returns to steady state over many frames rather than growing (`taffy_node_count_does_not_grow_unboundedly`); a genuine size change still resizes correctly (`a_layout_change_still_resizes_the_reused_node`). |
+| **8** | Persistent Taffy (`ElementInstance` kept its layout node across frames). Shipped, then removed: see §2.5. | — |
 | **9** | Per-layer GPU slabs (§4): suballocation, per-layer transform uniforms, per-layer sorts. | A `TRANSFORM`-only frame issues zero `write_buffer` beyond one uniform. Idle window issues zero. |
 | **10** | **Instance-tier occlusion culling** (§8.1): coverage queried against the layer's local `BoundsTree`, culled at emission time for already-dirty layers only (§8.2). | Occluded instances inside a dirty layer emit no primitives; a clean layer's slab does not churn when an occluder moves. Validate mode still clean. |
 | **11** | Texture-retained layers and overscroll buffers (§3.3, §7) — **as shipped**: a layer above `LayerPolicy::rasterize_above` (or any buffered layer) with packable, nested-free content bakes into a persistent renderer-side texture at record time (`emit_layer_texture_render`); its spans carry `LayerTextureTarget`, so the renderer redirects them into `layer_textures[layer_id]` through a viewport remap (`vp_origin = −texture_origin`, `vp_size = window`) with a zero transform translate — the packed coordinates are already texture-relative, so no shader variants exist. Clean frames composite via the #96 skip condition: one `PaintSurface { content: SurfaceContent::Layer(id) }` through the existing surfaces pipeline, clipped to the layer's visible rect. Buffered layers (`overdraw_margin > 0`) widen their own overflow clip by the margin (`div.rs`), exempt margin-band content from instance culling (`cull_covered_instances_excluding_overdraw`), and virtualized lists (`virtual_list`, `uniform_list`, `h_list`) skip per-item layout on shift frames via `prepare_scroll_buffer`, refill at 50 % margin consumption, and re-anchor on the refill frame. `WGPUI_LAYERS_RASTERIZE=0` forces everything primitive-retained. Counters: `layer: rasterized`, `layer: texture allocated` (renderer), `layer: composited (texture)`, `scroll: buffer refills`. Known v1 limits: buffered elements must sit under `.layer_keyed` (a plain `.layer()` re-records on the scroll notify), hover styling inside a buffer goes stale between refills, and the glide still re-runs the view's `render` — the per-item layout and primitive emission are what got removed. | Scroll frame cost independent of item count between refills — tested (`an_overscroll_buffer_shifts_without_rerecording_then_refills`). |

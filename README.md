@@ -212,8 +212,12 @@ div()
     .hover(|style| style.bg(colors.accent_hover))
     .active(|style| style.bg(colors.accent_active))
     .focus(|style| style.border_color(colors.accent))
+    // Change color gradually rather than at once.
+    .transition(Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()))
     .child("Click me")
 ```
+
+A transition covers the background, border color, shadows and opacity. For motion that does not come from a change of style, see [`with_animation`](#animations).
 
 Conditional styling:
 
@@ -495,7 +499,7 @@ The `test-support` feature provides `TestAppContext`, a headless context for uni
 
 ```toml
 [dev-dependencies]
-gpui = { git = "https://github.com/gpui-ce/wgpui", features = ["test-support"] }
+gpui-ce = { git = "https://github.com/Far-Beyond-Pulsar/wgpui", features = ["test-support"] }
 ```
 
 ```rust
