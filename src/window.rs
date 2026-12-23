@@ -1623,7 +1623,10 @@ pub(crate) struct Frame {
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
+    /// Selector and bounds of every tagged element in this frame, in paint
+    /// order. A replayed range copies its entries, so an element that left the
+    /// tree has none.
+    pub(crate) debug_bounds: Vec<(String, Bounds<Pixels>)>,
     // Broadened beyond the plain inspector/debug_assertions gate below: this
     // field backs `Window::build_inspector_element_id`, which flamegraph-only
     // (release) builds also need, to attribute CPU spans in `element.rs`'s
@@ -1666,9 +1669,21 @@ pub(crate) struct PaintIndex {
     tab_handle_index: usize,
     replay_records_index: usize,
     line_layout_index: LineLayoutIndex,
+    #[cfg(any(test, feature = "test-support"))]
+    debug_bounds_index: usize,
 }
 
 impl Frame {
+    /// Where the element tagged `selector` was last painted in this frame.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn debug_bounds_of(&self, selector: &str) -> Option<Bounds<Pixels>> {
+        self.debug_bounds
+            .iter()
+            .rev()
+            .find(|(name, _)| name == selector)
+            .map(|(_, bounds)| *bounds)
+    }
+
     pub(crate) fn new(dispatch_tree: DispatchTree) -> Self {
         Frame {
             accessible_controls: Vec::new(),
@@ -1689,7 +1704,7 @@ impl Frame {
             cursor_styles: Vec::new(),
 
             #[cfg(any(test, feature = "test-support"))]
-            debug_bounds: FxHashMap::default(),
+            debug_bounds: Vec::new(),
 
             #[cfg(any(feature = "inspector", debug_assertions, feature = "flamegraph"))]
             next_inspector_instance_ids: FxHashMap::default(),
@@ -1729,6 +1744,9 @@ impl Frame {
         self.tab_stops.clear();
         self.replay_records.clear();
         self.focus = None;
+
+        #[cfg(any(test, feature = "test-support"))]
+        self.debug_bounds.clear();
 
         #[cfg(any(feature = "inspector", debug_assertions, feature = "flamegraph"))]
         self.next_inspector_instance_ids.clear();
@@ -3835,14 +3853,6 @@ impl Window {
         self.publish_accessibility();
         self.next_frame.clear();
         self.move_pointer_if_hover_moved(cx);
-        // Debug bounds are recorded when an element paints, and a cached view
-        // that replays paints nothing. Carry the last bounds of every selector
-        // forward, so a test reads them whichever frame drew them last: a
-        // replayed view's bounds are the ones it last painted.
-        #[cfg(any(test, feature = "test-support"))]
-        self.next_frame
-            .debug_bounds
-            .clone_from(&self.rendered_frame.debug_bounds);
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
 
@@ -4614,6 +4624,18 @@ impl Window {
             ),
         ];
 
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let (start, end) = (paint.start.debug_bounds_index, paint.end.debug_bounds_index);
+            let len = frame.debug_bounds.len();
+            if start > end {
+                return Some(("paint debug_bounds", start, end));
+            }
+            if end > len {
+                return Some(("paint debug_bounds", end, len));
+            }
+        }
+
         for (name, start, end, len) in checks {
             // `start > end` panics just as hard as `end > len`, and both mean
             // the same thing: this range no longer describes the array.
@@ -4761,6 +4783,8 @@ impl Window {
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             replay_records_index: self.next_frame.replay_records.paint_len(),
             line_layout_index: self.text_system.layout_index(),
+            #[cfg(any(test, feature = "test-support"))]
+            debug_bounds_index: self.next_frame.debug_bounds.len(),
         }
     }
 
@@ -4797,6 +4821,13 @@ impl Window {
             &self.rendered_frame.replay_records,
             range,
             &target,
+        );
+        // Elements in a replayed range paint nothing, so their debug bounds
+        // travel with the rest of what they registered.
+        #[cfg(any(test, feature = "test-support"))]
+        self.next_frame.debug_bounds.extend_from_slice(
+            &self.rendered_frame.debug_bounds
+                [range.start.debug_bounds_index..range.end.debug_bounds_index],
         );
         self.next_frame.cursor_styles.extend(
             self.rendered_frame.cursor_styles
@@ -10606,6 +10637,48 @@ mod test {
             assert!(
                 cx.debug_bounds("cached-leaf").is_some(),
                 "round {round}: the replayed leaf's bounds are gone"
+            );
+        }
+    }
+
+    struct SelectorParent {
+        leaf: Option<crate::Entity<SelectorLeaf>>,
+    }
+
+    impl crate::Render for SelectorParent {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> impl crate::IntoElement {
+            crate::div().size_full().children(self.leaf.clone())
+        }
+    }
+
+    /// An element that left the tree has no debug bounds, on the next frame and
+    /// on every one after it, so a test can tell that something closed.
+    #[gpui::test]
+    fn a_removed_element_has_no_debug_bounds(cx: &mut TestAppContext) {
+        let leaf = cx.update(|cx| cx.new(|_| SelectorLeaf));
+        let window = cx.open_window(size(px(800.), px(600.)), move |_, _| SelectorParent {
+            leaf: Some(leaf),
+        });
+        cx.run_until_parked();
+        let cx = &mut crate::VisualTestContext::from_window(window.into(), cx);
+        assert!(cx.debug_bounds("cached-leaf").is_some());
+
+        window
+            .update(cx, |parent, _, cx| {
+                parent.leaf = None;
+                cx.notify();
+            })
+            .unwrap();
+        for round in 1..=3 {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear());
+            assert!(
+                cx.debug_bounds("cached-leaf").is_none(),
+                "round {round}: the removed leaf still has bounds"
             );
         }
     }

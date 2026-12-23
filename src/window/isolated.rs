@@ -299,6 +299,19 @@ impl Window {
         // Put the re-render's listeners where the walk will replay them from.
         let mut patched = false;
         if !resized && same_hitboxes {
+            // Tagged elements that moved inside the view are read where the
+            // re-render put them.
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                let tagged =
+                    recorded_paint.start.debug_bounds_index..recorded_paint.end.debug_bounds_index;
+                if tagged.len() == scratch.debug_bounds.len()
+                    && tagged.end <= self.rendered_frame.debug_bounds.len()
+                {
+                    self.rendered_frame.debug_bounds[tagged]
+                        .clone_from_slice(&scratch.debug_bounds);
+                }
+            }
             let controls = recorded_paint.start.accessible_controls_index..recorded_paint.end.accessible_controls_index;
             let listeners = recorded_paint.start.mouse_listeners_index
                 ..recorded_paint.end.mouse_listeners_index;
