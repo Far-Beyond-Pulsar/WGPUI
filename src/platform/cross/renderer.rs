@@ -968,6 +968,14 @@ impl WgpuPipelines {
             write_mask: wgpu::ColorWrites::ALL,
         })];
 
+        // What a filter samples was already blended into a texture, which
+        // leaves it premultiplied whatever the window's alpha mode is.
+        let filter_color_targets = &[Some(wgpu::ColorTargetState {
+            format: surface_configuration.format,
+            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+
         let globals_bind_group_layout =
             context
                 .device
@@ -1475,7 +1483,7 @@ impl WgpuPipelines {
                         module: &backdrop_filter_shader,
                         entry_point: Some("fs_backdrop_filter"),
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        targets: color_targets,
+                        targets: filter_color_targets,
                     }),
                     multiview_mask: None,
                     cache: None,
@@ -2320,35 +2328,52 @@ struct LayerTextureEntry {
     last_used_frame: u64,
 }
 
-/// Allocates the pool of full-surface-sized offscreen textures that
-/// content-filter groups render into, one per supported nesting depth.
-fn create_filter_group_textures(
-    device: &wgpu::Device,
-    width: u32,
-    height: u32,
-    format: wgpu::TextureFormat,
-) -> (Vec<wgpu::Texture>, Vec<wgpu::TextureView>) {
-    (0..MAX_FILTER_DEPTH)
-        .map(|_| {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("filter_group_texture"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            (texture, view)
-        })
-        .unzip()
+/// A texture the size and format of the window's swapchain images.
+struct FrameTexture {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+impl FrameTexture {
+    fn new(
+        device: &wgpu::Device,
+        surface_configuration: &wgpu::SurfaceConfiguration,
+        label: &str,
+    ) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: surface_configuration.width,
+                height: surface_configuration.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: surface_configuration.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self { texture, view }
+    }
+}
+
+/// Where content is painted with these filter groups open: the innermost
+/// group that has a texture, or the frame itself.
+fn paint_target<'a>(
+    framebuffer: &'a FrameTexture,
+    filter_groups: &'a [FrameTexture],
+    filter_stack: &[(FilterBoundary, Option<usize>)],
+) -> &'a FrameTexture {
+    filter_stack
+        .iter()
+        .rev()
+        .find_map(|(_, slot)| *slot)
+        .map_or(framebuffer, |slot| &filter_groups[slot])
 }
 
 pub struct WgpuRenderer {
@@ -2376,23 +2401,21 @@ pub struct WgpuRenderer {
     surface_bind_groups:
         Mutex<HashMap<crate::platform::cross::surface_registry::SurfaceId, [wgpu::BindGroup; 2]>>,
 
-    // Persistent framebuffer for browser-canvas-style blitting
-    persistent_framebuffer: Option<wgpu::Texture>,
-    persistent_framebuffer_view: Option<wgpu::TextureView>,
+    /// What a frame is painted into before it is copied to the swapchain.
+    persistent_framebuffer: FrameTexture,
     pending_frame_captures: Vec<PendingFrameCapture>,
     /// Regions copied into textures of their own after each frame.
     texture_exports: crate::texture_export::ExportCopies,
 
-    // Backdrop blur texture for capturing framebuffer content
-    backdrop_blur_texture: Option<wgpu::Texture>,
-    backdrop_blur_texture_view: Option<wgpu::TextureView>,
-    backdrop_blur_sampler: wgpu::Sampler,
-
-    // Pool of offscreen textures that content-filter groups (`with_filter_layer`)
-    // render into so their content can be blurred and composited as a unit.
-    // Indexed by nesting depth, sized to `MAX_FILTER_DEPTH`.
-    group_textures: Vec<wgpu::Texture>,
-    group_views: Vec<wgpu::TextureView>,
+    /// A copy of what is behind a backdrop blur, for it to sample: a pass
+    /// cannot read the texture it paints into. Made by the first frame that
+    /// has one.
+    backdrop: Option<FrameTexture>,
+    /// What content-filter groups (`with_filter_layer`) paint into, so that
+    /// each is filtered and composited as a unit. Indexed by nesting depth, up
+    /// to `MAX_FILTER_DEPTH`; made by the first frame that nests that deep.
+    filter_groups: Vec<FrameTexture>,
+    filter_sampler: wgpu::Sampler,
 
     // Per-layer persistent slab state (spec #94). The registry owns the
     // allocator and residency decisions; the buffers are the grow-only
@@ -2693,11 +2716,11 @@ impl WgpuRenderer {
     /// What this renderer last put on screen: the persistent framebuffer every
     /// frame is composed in before it is copied to the swapchain.
     pub(crate) fn read_back_presented(&self) -> Vec<u8> {
-        match (&self.headless_target, &self.persistent_framebuffer) {
-            (Some(target), _) => self.read_texture_rgba(target),
-            (None, Some(framebuffer)) => self.read_texture_rgba(framebuffer),
-            (None, None) => Vec::new(),
-        }
+        self.read_texture_rgba(
+            self.headless_target
+                .as_ref()
+                .unwrap_or(&self.persistent_framebuffer.texture),
+        )
     }
 
     /// Draw `scene` with a brand-new renderer sharing this one's device and
@@ -2875,8 +2898,8 @@ impl WgpuRenderer {
             ..Default::default()
         });
 
-        let backdrop_blur_sampler = context.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("backdrop_blur_sampler"),
+        let filter_sampler = context.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("filter_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
@@ -2911,50 +2934,11 @@ impl WgpuRenderer {
             &color_adjustments_buffer,
         );
 
-        // Create persistent framebuffer for browser-canvas-style blitting
-        let persistent_framebuffer = context.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("persistent_framebuffer"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-
-        let persistent_framebuffer_view =
-            persistent_framebuffer.create_view(&wgpu::TextureViewDescriptor::default());
-
-        // Create backdrop blur texture for capturing framebuffer content
-        let backdrop_blur_texture = context.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("backdrop_blur_texture"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-
-        let backdrop_blur_texture_view =
-            backdrop_blur_texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let (group_textures, group_views) =
-            create_filter_group_textures(&context.device, width, height, format);
+        let persistent_framebuffer = FrameTexture::new(
+            &context.device,
+            &surface_configuration,
+            "persistent_framebuffer",
+        );
 
         let slab_buffers = SlabGpuBuffers::new(
             &context.device,
@@ -2975,18 +2959,15 @@ impl WgpuRenderer {
             atlas,
             atlas_sampler,
             surface_sampler,
-            backdrop_blur_sampler,
             pipelines,
             rendering_parameters: RenderingParameters::from_env(),
             surface_bind_groups: Mutex::new(HashMap::new()),
-            persistent_framebuffer: Some(persistent_framebuffer),
-            persistent_framebuffer_view: Some(persistent_framebuffer_view),
+            persistent_framebuffer,
             pending_frame_captures: Vec::new(),
             texture_exports: Default::default(),
-            backdrop_blur_texture: Some(backdrop_blur_texture),
-            backdrop_blur_texture_view: Some(backdrop_blur_texture_view),
-            group_textures,
-            group_views,
+            backdrop: None,
+            filter_groups: Vec::new(),
+            filter_sampler,
             slab_registry: SlabRegistry::new(),
             slab_buffers,
             slab_group_cache: SlabGroupCache::default(),
@@ -3614,13 +3595,7 @@ impl WgpuRenderer {
         encoder: &mut wgpu::CommandEncoder,
         captures: Vec<crate::platform::FrameCaptureRequest>,
     ) -> Vec<PendingFrameCapture> {
-        let Some(source) = self
-            .persistent_framebuffer
-            .as_ref()
-            .or(self.headless_target.as_ref())
-        else {
-            return Vec::new();
-        };
+        let source = &self.persistent_framebuffer.texture;
         let source_width = source.width();
         let source_height = source.height();
         let bgra = matches!(
@@ -3762,6 +3737,48 @@ impl WgpuRenderer {
         })
     }
 
+    /// Make the frame-sized textures `scene`'s filters need. Most windows have
+    /// none, and each is as large as the window.
+    fn prepare_filter_textures(&mut self, scene: &Scene) {
+        let new_texture = |label| {
+            FrameTexture::new(&self.context.device, &self.surface_configuration, label)
+        };
+        if self.backdrop.is_none() && !scene.backdrop_filters.is_empty() {
+            self.backdrop = Some(new_texture("backdrop"));
+        }
+        let mut depth = 0usize;
+        for boundary in &scene.filter_boundaries {
+            if boundary.is_start {
+                depth += 1;
+                if depth <= MAX_FILTER_DEPTH && depth > self.filter_groups.len() {
+                    self.filter_groups.push(new_texture("filter_group"));
+                }
+            } else {
+                depth = depth.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Binds what a filter samples.
+    fn filter_source_bind_group(&self, source: &wgpu::TextureView) -> wgpu::BindGroup {
+        self.context
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("filter_source_bind_group"),
+                layout: &self.pipelines.backdrop_texture_bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(source),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.filter_sampler),
+                    },
+                ],
+            })
+    }
+
     /// Encode `scene` into `acquired`, submit and present it.
     pub(crate) fn render(
         &mut self,
@@ -3774,6 +3791,7 @@ impl WgpuRenderer {
             surface_texture,
             frame_texture,
         } = acquired;
+        self.prepare_filter_textures(scene);
         // External surfaces that show a frame they had not shown before.
         let mut surface_frames_shown = 0u32;
         log::trace!("Renderer::draw: starting frame");
@@ -4169,25 +4187,10 @@ impl WgpuRenderer {
                     }],
                 });
 
-        let backdrop_texture_bind_group =
-            self.context
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("backdrop_texture_bind_group"),
-                    layout: &self.pipelines.backdrop_texture_bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(
-                                self.backdrop_blur_texture_view.as_ref().unwrap(),
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&self.backdrop_blur_sampler),
-                        },
-                    ],
-                });
+        let backdrop_texture_bind_group = self
+            .backdrop
+            .as_ref()
+            .map(|backdrop| self.filter_source_bind_group(&backdrop.view));
 
         let underlines_bind_group =
             self.context
@@ -4262,10 +4265,7 @@ impl WgpuRenderer {
             let mut pass = command_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: self
-                        .persistent_framebuffer_view
-                        .as_ref()
-                        .expect("persistent framebuffer view must exist"),
+                    view: &self.persistent_framebuffer.view,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -4291,7 +4291,7 @@ impl WgpuRenderer {
             let mut paths_vertex_offset: u32 = 0;
 
             // Stack of active content-filter groups. Each entry pairs the group's
-            // `FilterBoundary` start marker with the `group_textures`/`group_views`
+            // `FilterBoundary` start marker with the `filter_groups`
             // slot its content is being rendered into (`None` if the group exceeded
             // `MAX_FILTER_DEPTH` and is being painted inline, unisolated).
             let mut filter_stack: Vec<(FilterBoundary, Option<usize>)> = Vec::new();
@@ -4386,10 +4386,12 @@ impl WgpuRenderer {
                                         label: Some("main"),
                                         color_attachments: &[Some(
                                             wgpu::RenderPassColorAttachment {
-                                                view: self
-                                                    .persistent_framebuffer_view
-                                                    .as_ref()
-                                                    .expect("framebuffer exists during draw"),
+                                                view: &paint_target(
+                                                    &self.persistent_framebuffer,
+                                                    &self.filter_groups,
+                                                    &filter_stack,
+                                                )
+                                                .view,
                                                 ops: wgpu::Operations {
                                                     load: wgpu::LoadOp::Load,
                                                     store: wgpu::StoreOp::Store,
@@ -4537,10 +4539,12 @@ impl WgpuRenderer {
                                 &wgpu::RenderPassDescriptor {
                                     label: Some("main"),
                                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                        view: self
-                                            .persistent_framebuffer_view
-                                            .as_ref()
-                                            .expect("framebuffer exists during draw"),
+                                        view: &paint_target(
+                                                    &self.persistent_framebuffer,
+                                                    &self.filter_groups,
+                                                    &filter_stack,
+                                                )
+                                                .view,
                                         ops: wgpu::Operations {
                                             load: wgpu::LoadOp::Load,
                                             store: wgpu::StoreOp::Store,
@@ -4775,21 +4779,17 @@ impl WgpuRenderer {
                         // End the current render pass to copy texture
                         drop(pass);
 
-                        // Copy surface texture to backdrop_blur_texture for sampling
-                        if let Some(ref blur_texture) = self.backdrop_blur_texture {
-                            // Use actual surface texture size (may differ from configured size)
-                            let surface_size = frame_texture.size();
-
-                            // Only copy if sizes match (otherwise skip to avoid validation error)
-                            if surface_size.width == blur_texture.width()
-                                && surface_size.height == blur_texture.height()
-                            {
-                                command_encoder.copy_texture_to_texture(
-                                    frame_texture.as_image_copy(),
-                                    blur_texture.as_image_copy(),
-                                    surface_size,
-                                );
-                            }
+                        let target = paint_target(
+                            &self.persistent_framebuffer,
+                            &self.filter_groups,
+                            &filter_stack,
+                        );
+                        if let Some(backdrop) = &self.backdrop {
+                            command_encoder.copy_texture_to_texture(
+                                target.texture.as_image_copy(),
+                                backdrop.texture.as_image_copy(),
+                                target.texture.size(),
+                            );
                         }
 
                         // Begin new render pass with Load to preserve existing content
@@ -4801,8 +4801,7 @@ impl WgpuRenderer {
                         pass = command_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("main_resumed"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &frame_texture
-                                    .create_view(&wgpu::TextureViewDescriptor::default()),
+                                view: &target.view,
                                 ops: wgpu::Operations {
                                     load: wgpu::LoadOp::Load,
                                     store: wgpu::StoreOp::Store,
@@ -4829,7 +4828,7 @@ impl WgpuRenderer {
                         pass.set_pipeline(&self.pipelines.backdrop_filters_pipeline);
                         pass.set_bind_group(0, &self.pipelines.globals_bind_group, &[]);
                         pass.set_bind_group(1, &backdrop_filters_bind_group, &[]);
-                        pass.set_bind_group(2, &backdrop_texture_bind_group, &[]);
+                        pass.set_bind_group(2, backdrop_texture_bind_group.as_ref(), &[]);
                         pass.draw(
                             0..4,
                             backdrop_filters_first_instance..backdrop_filters_first_instance + count,
@@ -4857,7 +4856,7 @@ impl WgpuRenderer {
 
                         if boundary.is_start {
                             let depth = filter_stack.len();
-                            if depth >= self.group_textures.len() {
+                            if depth >= self.filter_groups.len() {
                                 // Exceeded the supported nesting depth: paint the group's
                                 // content inline (unisolated/unblurred) rather than dropping it.
                                 filter_stack.push((boundary, None));
@@ -4872,7 +4871,7 @@ impl WgpuRenderer {
                                 pass = command_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                                     label: Some("filter_group"),
                                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                        view: &self.group_views[depth],
+                                        view: &self.filter_groups[depth].view,
                                         ops: wgpu::Operations {
                                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                                             store: wgpu::StoreOp::Store,
@@ -4908,15 +4907,14 @@ impl WgpuRenderer {
                             };
 
                             // End the group's pass: its content is now baked into
-                            // `group_textures[depth]`.
+                            // `filter_groups[depth]`.
                             drop(pass);
 
-                            let surface_view = frame_texture
-                                .create_view(&wgpu::TextureViewDescriptor::default());
-                            let parent_view: &wgpu::TextureView = match filter_stack.last() {
-                                Some((_, Some(parent_depth))) => &self.group_views[*parent_depth],
-                                _ => &surface_view,
-                            };
+                            let parent = paint_target(
+                                &self.persistent_framebuffer,
+                                &self.filter_groups,
+                                &filter_stack,
+                            );
 
                             #[cfg(feature = "flamegraph")]
                             let flamegraph_filter_group_resumed_pass = self.reserve_gpu_timestamps(
@@ -4926,7 +4924,7 @@ impl WgpuRenderer {
                             pass = command_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                                 label: Some("filter_group_resumed"),
                                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                    view: parent_view,
+                                    view: &parent.view,
                                     ops: wgpu::Operations {
                                         load: wgpu::LoadOp::Load,
                                         store: wgpu::StoreOp::Store,
@@ -4986,26 +4984,8 @@ impl WgpuRenderer {
                                     }],
                                 },
                             );
-                            let composite_texture_bind_group = self.context.device.create_bind_group(
-                                &wgpu::BindGroupDescriptor {
-                                    label: Some("filter_group_texture_bind_group"),
-                                    layout: &self.pipelines.backdrop_texture_bind_group_layout,
-                                    entries: &[
-                                        wgpu::BindGroupEntry {
-                                            binding: 0,
-                                            resource: wgpu::BindingResource::TextureView(
-                                                &self.group_views[depth],
-                                            ),
-                                        },
-                                        wgpu::BindGroupEntry {
-                                            binding: 1,
-                                            resource: wgpu::BindingResource::Sampler(
-                                                &self.backdrop_blur_sampler,
-                                            ),
-                                        },
-                                    ],
-                                },
-                            );
+                            let composite_texture_bind_group =
+                                self.filter_source_bind_group(&self.filter_groups[depth].view);
 
                             pass.set_pipeline(&self.pipelines.backdrop_filters_pipeline);
                             pass.set_bind_group(0, &self.pipelines.globals_bind_group, &[]);
@@ -5334,38 +5314,26 @@ impl WgpuRenderer {
             }
         }
 
-        let pending_exports = match &self.persistent_framebuffer {
-            Some(frame) => self.texture_exports.record(&self.context.device, &mut command_encoder, frame),
-            None => Vec::new(),
-        };
+        let pending_exports = self.texture_exports.record(
+            &self.context.device,
+            &mut command_encoder,
+            &self.persistent_framebuffer.texture,
+        );
 
-        // Blit persistent framebuffer to swapchain
-        if let Some(ref persistent_framebuffer) = self.persistent_framebuffer {
-            // The acquired image can still have the size from before a resize
-            // while the configuration already has the new one: copy only what
-            // both textures hold, or the copy fails validation.
-            let extent = common_copy_extent(
-                self.surface_configuration.width,
-                self.surface_configuration.height,
-                persistent_framebuffer.size(),
-                frame_texture.size(),
-            );
-            command_encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: persistent_framebuffer,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: &frame_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                extent,
-            );
-        }
+        // The acquired image can still have the size from before a resize
+        // while the configuration already has the new one: copy only what
+        // both textures hold, or the copy fails validation.
+        let extent = common_copy_extent(
+            self.surface_configuration.width,
+            self.surface_configuration.height,
+            self.persistent_framebuffer.texture.size(),
+            frame_texture.size(),
+        );
+        command_encoder.copy_texture_to_texture(
+            self.persistent_framebuffer.texture.as_image_copy(),
+            frame_texture.as_image_copy(),
+            extent,
+        );
 
         // Close out the GpuSubmitPresent bracket and record the resolve +
         // resolve-to-staging copy for this frame's generation, before the
@@ -5504,70 +5472,13 @@ impl WgpuRenderer {
             self.headless_target = Some(self.create_headless_target());
         }
 
-        // Recreate persistent framebuffer at new size
-        let persistent_framebuffer = self
-            .context
-            .device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("persistent_framebuffer"),
-                size: wgpu::Extent3d {
-                    width: self.surface_configuration.width,
-                    height: self.surface_configuration.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: self.surface_configuration.format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-
-        let persistent_framebuffer_view =
-            persistent_framebuffer.create_view(&wgpu::TextureViewDescriptor::default());
-
-        self.persistent_framebuffer = Some(persistent_framebuffer);
-        self.persistent_framebuffer_view = Some(persistent_framebuffer_view);
-
-        // Recreate backdrop blur capture texture at the new size so that
-        // copy_texture_to_texture doesn't silently skip due to a size mismatch.
-        let backdrop_blur_texture = self
-            .context
-            .device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("backdrop_blur_texture"),
-                size: wgpu::Extent3d {
-                    width: self.surface_configuration.width,
-                    height: self.surface_configuration.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: self.surface_configuration.format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-        let backdrop_blur_texture_view =
-            backdrop_blur_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.backdrop_blur_texture = Some(backdrop_blur_texture);
-        self.backdrop_blur_texture_view = Some(backdrop_blur_texture_view);
-
-        // Recreate the content-filter group textures at the new size so they stay
-        // pixel-aligned with the surface (group composites sample using
-        // `pixel_position / globals.viewport_size` UVs, just like backdrop blur).
-        let (group_textures, group_views) = create_filter_group_textures(
+        self.persistent_framebuffer = FrameTexture::new(
             &self.context.device,
-            self.surface_configuration.width,
-            self.surface_configuration.height,
-            self.surface_configuration.format,
+            &self.surface_configuration,
+            "persistent_framebuffer",
         );
-        self.group_textures = group_textures;
-        self.group_views = group_views;
+        self.backdrop = None;
+        self.filter_groups.clear();
 
         // Layer textures (#96) are sized to their layer's buffer extent, not
         // the surface, so they survive a resize — but their content was
@@ -5888,6 +5799,10 @@ impl Drop for WgpuRenderer {
 #[cfg(test)]
 #[path = "renderer_slab_tests.rs"]
 mod slab_tests;
+
+#[cfg(test)]
+#[path = "renderer_filter_tests.rs"]
+mod filter_tests;
 
 #[cfg(test)]
 mod legacy_upload_tests {

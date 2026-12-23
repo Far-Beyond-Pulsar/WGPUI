@@ -3555,14 +3555,12 @@ impl Interactivity {
                 let build_tooltip = Rc::new(move |window: &mut Window, cx: &mut App| {
                     Some(((tooltip_builder.build)(window, cx), tooltip_is_hoverable))
                 });
-                // Use bounds instead of testing hitbox since this is called during prepaint.
                 let check_is_hovered_during_prepaint = Rc::new({
                     let pending_mouse_down = pending_mouse_down.clone();
-                    let source_bounds = hitbox.bounds;
+                    let hitbox = hitbox.clone();
                     move |window: &Window| {
                         pending_mouse_down.borrow().is_none()
-                            && source_bounds.contains(&window.mouse_position())
-                            && !window.is_bounds_occluded(source_bounds)
+                            && window.is_hovered_in_next_frame(&hitbox)
                     }
                 });
                 let check_is_hovered = Rc::new({
@@ -3986,9 +3984,8 @@ pub(crate) fn register_tooltip_mouse_handlers(
 ///
 /// The mouse hovering logic also relies on being called from window prepaint in order to handle the
 /// case where the element the tooltip is on is not rendered - in that case its mouse listeners are
-/// also not registered. During window prepaint, the hitbox information is not available, so
-/// `check_is_hovered_during_prepaint` is used which bases the check off of the absolute bounds of
-/// the element.
+/// also not registered. During window prepaint, `Hitbox::is_hovered` still answers for the last
+/// frame, so `check_is_hovered_during_prepaint` asks about the one being built.
 ///
 fn handle_tooltip_mouse_move(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
@@ -4046,13 +4043,18 @@ fn handle_tooltip_mouse_move(
                     cx.update(|window, cx| {
                         let new_tooltip =
                             build_tooltip(window, cx).map(|(view, tooltip_is_hoverable)| {
-                                let active_tooltip = active_tooltip.clone();
+                                // Weak: `active_tooltip` holds this closure.
+                                let active_tooltip = Rc::downgrade(&active_tooltip);
                                 ActiveTooltip::Visible {
                                     tooltip: AnyTooltip {
                                         view,
                                         mouse_position: window.mouse_position(),
                                         check_visible_and_update: Rc::new(
                                             move |tooltip_bounds, window, cx| {
+                                                let Some(active_tooltip) = active_tooltip.upgrade()
+                                                else {
+                                                    return false;
+                                                };
                                                 handle_tooltip_check_visible_and_update(
                                                     &active_tooltip,
                                                     tooltip_is_hoverable,
@@ -4561,5 +4563,91 @@ impl ScrollHandle {
     /// Get the count of children for scrollable item.
     pub fn children_count(&self) -> usize {
         self.0.borrow().child_bounds.len()
+    }
+}
+
+#[cfg(test)]
+mod tooltip_tests {
+    use super::*;
+    use crate::{
+        AppContext as _, Context, Modifiers, Render, TestAppContext,
+        VisualTestContext, div, util::FluentBuilder as _,
+    };
+
+    struct Tooltip;
+
+    impl Render for Tooltip {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size(px(20.))
+        }
+    }
+
+    /// A panel with one element that has a tooltip, at (50, 50).
+    #[derive(Default)]
+    struct Panel {
+        layer: bool,
+        background: bool,
+        covered: bool,
+    }
+
+    impl Render for Panel {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let panel = div()
+                .id("panel")
+                .absolute()
+                .left(px(50.))
+                .top(px(50.))
+                .size(px(200.))
+                .when(self.background, |panel| panel.bg(crate::white()))
+                .when(self.layer, |panel| panel.layer())
+                .child(
+                    div()
+                        .id("target")
+                        .size(px(40.))
+                        .tooltip(|_, cx| cx.new(|_| Tooltip).into()),
+                );
+            div().size_full().child(panel).when(self.covered, |root| {
+                root.child(div().absolute().size_full().occlude())
+            })
+        }
+    }
+
+    fn hover_target(cx: &mut VisualTestContext) -> bool {
+        cx.simulate_mouse_move(point(px(60.), px(60.)), None, Modifiers::default());
+        cx.executor().advance_clock(TOOLTIP_SHOW_DELAY);
+        cx.run_until_parked();
+        tooltip_shown(cx)
+    }
+
+    fn tooltip_shown(cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, _| window.tooltip_bounds.is_some())
+    }
+
+    #[gpui::test]
+    fn a_tooltip_shows_whatever_is_painted_under_its_element(cx: &mut TestAppContext) {
+        for (layer, background) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (_, cx) = cx.add_window_view(|_, _| Panel {
+                layer,
+                background,
+                covered: false,
+            });
+            assert!(
+                hover_target(cx),
+                "no tooltip with layer: {layer}, background: {background}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn a_tooltip_goes_away_when_something_covers_its_element(cx: &mut TestAppContext) {
+        let (panel, cx) = cx.add_window_view(|_, _| Panel::default());
+        assert!(hover_target(cx));
+
+        panel.update(cx, |panel, cx| {
+            panel.covered = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(!tooltip_shown(cx));
     }
 }
