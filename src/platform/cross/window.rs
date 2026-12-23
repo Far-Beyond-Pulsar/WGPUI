@@ -139,6 +139,19 @@ impl CrossWindow {
         }))
     }
 
+    #[cfg(target_os = "macos")]
+    fn defer_window_action(&self, action: fn(&winit::window::Window)) {
+        // AppKit runs zoom synchronously. The foreground executor drains inside
+        // winit's event handler, where nested resize events queue and redraws
+        // are skipped. Return to the main queue before starting the animation.
+        let window = Arc::downgrade(self.window());
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            if let Some(window) = window.upgrade() {
+                action(&window);
+            }
+        });
+    }
+
     /// A renderer for this window on `context`. With the threaded compositor
     /// its swapchain is configured on the compositor thread.
     pub(crate) fn make_renderer(
@@ -705,6 +718,9 @@ impl PlatformWindow for CrossWindow {
         if super::platform::quiet_windows() {
             return;
         }
+        #[cfg(target_os = "macos")]
+        self.defer_window_action(|window| window.set_maximized(!window.is_maximized()));
+        #[cfg(not(target_os = "macos"))]
         self.window().set_maximized(!self.window().is_maximized());
     }
 
