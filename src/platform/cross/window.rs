@@ -90,6 +90,8 @@ pub(crate) struct Callbacks {
         Cell<Option<Box<dyn FnMut(crate::accessibility::AccessibilityRequest)>>>,
     pub(crate) on_request_frame: Cell<Option<Box<dyn FnMut(crate::RequestFrameOptions)>>>,
     pub(crate) on_frame_wanted: Cell<Option<Box<dyn FnMut() -> bool>>>,
+    pub(crate) on_watch_for_changes:
+        Cell<Option<Box<dyn FnMut(bool) -> Option<std::time::Duration>>>>,
     pub(crate) on_input:
         Cell<Option<Box<dyn FnMut(crate::PlatformInput) -> crate::DispatchEventResult>>>,
     pub(crate) on_active_status_change: Cell<Option<Box<dyn FnMut(bool)>>>,
@@ -167,8 +169,7 @@ impl CrossWindow {
     /// renderer could not finish the last. Never for a window with no area,
     /// whose redraws are dropped; it is redrawn when it gets its size back.
     pub(crate) fn wants_frame(&self) -> bool {
-        let size = self.window().inner_size();
-        if size.width == 0 || size.height == 0 {
+        if !self.has_area() {
             return false;
         }
         let mut wanted = self.force_render();
@@ -179,6 +180,27 @@ impl CrossWindow {
                 wanted |= callback();
             });
         wanted
+    }
+
+    /// Let the window look for changes, given whether the event loop `ran`
+    /// anything since the last call; returns how soon it wants to look again.
+    pub(crate) fn watch_for_changes(&self, ran: bool) -> Option<std::time::Duration> {
+        if !self.has_area() {
+            return None;
+        }
+        let mut again = None;
+        self.0
+            .state
+            .callbacks
+            .invoke_mut(&self.0.state.callbacks.on_watch_for_changes, |callback| {
+                again = callback(ran);
+            });
+        again
+    }
+
+    fn has_area(&self) -> bool {
+        let size = self.window().inner_size();
+        size.width > 0 && size.height > 0
     }
 
     pub(crate) fn set_ime_allowed(&self, allowed: bool) {
@@ -741,6 +763,17 @@ impl PlatformWindow for CrossWindow {
 
     fn on_frame_wanted(&self, callback: Box<dyn FnMut() -> bool>) {
         self.0.state.callbacks.on_frame_wanted.set(Some(callback));
+    }
+
+    fn on_watch_for_changes(
+        &self,
+        callback: Box<dyn FnMut(bool) -> Option<std::time::Duration>>,
+    ) {
+        self.0
+            .state
+            .callbacks
+            .on_watch_for_changes
+            .set(Some(callback));
     }
 
     fn on_input(
