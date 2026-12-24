@@ -205,6 +205,11 @@ impl TestAppContext {
         self.test_platform.did_prompt_for_new_path()
     }
 
+    /// Returns whether a path selection dialog is waiting for a response.
+    pub fn did_prompt_for_paths(&self) -> bool {
+        self.test_platform.did_prompt_for_paths()
+    }
+
     /// returns a new `TestAppContext` re-using the same executors to interleave tasks.
     pub fn new_app(&self) -> TestAppContext {
         Self::build(self.dispatcher.clone(), self.fn_name)
@@ -379,6 +384,15 @@ impl TestAppContext {
         select_path: impl FnOnce(&std::path::Path) -> Option<std::path::PathBuf>,
     ) {
         self.test_platform.simulate_new_path_selection(select_path);
+    }
+
+    /// Responds to the oldest pending path selection dialog. Return `None` to cancel.
+    #[track_caller]
+    pub fn simulate_path_prompt_response(
+        &self,
+        select_paths: impl FnOnce(&crate::PathPromptOptions) -> Option<Vec<PathBuf>>,
+    ) {
+        self.test_platform.simulate_path_prompt_response(select_paths);
     }
 
     /// Simulates clicking a button in an platform-level alert dialog.
@@ -1128,5 +1142,61 @@ impl AnyWindowHandle {
     ) -> Entity<V> {
         self.update(cx, |_, window, cx| cx.new(|cx| build_view(window, cx)))
             .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{PathPromptOptions, TestAppContext};
+    use std::path::PathBuf;
+
+    #[gpui::test]
+    async fn simulated_path_prompts_deliver_selection_and_cancellation(cx: &mut TestAppContext) {
+        assert!(!cx.did_prompt_for_paths());
+        let (selection, cancellation) = cx.update(|cx| {
+            (
+                cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: true,
+                    prompt: Some("Select directories".into()),
+                }),
+                cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: None,
+                }),
+            )
+        });
+        assert!(cx.did_prompt_for_paths());
+
+        let paths = vec![PathBuf::from("first"), PathBuf::from("second")];
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.directories && options.multiple && !options.files);
+            assert_eq!(options.prompt.as_deref(), Some("Select directories"));
+            Some(paths.clone())
+        });
+        assert_eq!(
+            selection
+                .await
+                .expect("selection response")
+                .expect("selection success"),
+            Some(paths)
+        );
+        assert!(cx.did_prompt_for_paths());
+
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.files && !options.directories && !options.multiple);
+            None
+        });
+        assert_eq!(
+            cancellation
+                .await
+                .expect("cancellation response")
+                .expect("cancellation success"),
+            None
+        );
+        assert!(!cx.did_prompt_for_paths());
     }
 }
