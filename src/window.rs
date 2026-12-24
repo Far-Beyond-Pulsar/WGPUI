@@ -1187,6 +1187,15 @@ impl FocusHandle {
         window.focus(self, cx)
     }
 
+    /// Returns whether this handle is attached to a focusable element in the last rendered frame.
+    pub fn is_rendered(&self, window: &Window) -> bool {
+        window
+            .rendered_frame
+            .dispatch_tree
+            .focusable_node_id(self.id)
+            .is_some()
+    }
+
     /// Obtains whether the element associated with this handle is currently focused.
     pub fn is_focused(&self, window: &Window) -> bool {
         self.id.is_focused(window)
@@ -3019,7 +3028,7 @@ impl Window {
             .find(|control| control.id == request.target_node)
             .cloned();
         if let Some(control) = target {
-            control.perform(request.action, self, cx);
+            control.perform(request.action, request.data.as_ref(), self, cx);
         }
     }
 

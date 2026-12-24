@@ -15,6 +15,7 @@
 //! and Tailwind-like styling that you can use to build your own custom elements. Div is
 //! constructed by combining these two systems into an all-in-one element.
 
+use crate::accessibility::AccessibleActionListener;
 use crate::instance::{ElementInstance, SiblingSegments};
 use crate::layer::LayerItem;
 use crate::time_ext::Instant;
@@ -91,6 +92,10 @@ impl<T: 'static> DragMoveEvent<T> {
 }
 
 impl Interactivity {
+    fn accessible_properties(&mut self) -> &mut native_accesskit::Node {
+        Rc::make_mut(self.accessible_properties.get_or_insert_with(Rc::default))
+    }
+
     /// Create an `Interactivity`, capturing the caller location in debug mode.
     #[cfg(any(feature = "inspector", debug_assertions))]
     #[track_caller]
@@ -651,6 +656,98 @@ pub trait InteractiveElement: Sized {
     /// Retrieve the interactivity state associated with this element
     fn interactivity(&mut self) -> &mut Interactivity;
 
+    /// Set the author-provided identifier that accessibility clients can use to find this element.
+    /// Keep it stable and unique among siblings in the accessibility tree.
+    fn accessibility_id(mut self, id: impl Into<SharedString>) -> Self {
+        self.interactivity()
+            .accessible_properties()
+            .set_author_id(id.into().as_str());
+        self
+    }
+
+    /// Set supplementary information to announce alongside the accessible label.
+    fn aria_description(mut self, description: impl Into<SharedString>) -> Self {
+        self.interactivity()
+            .accessible_properties()
+            .set_description(description.into().as_str());
+        self
+    }
+
+    /// Report the element's text value to accessibility clients.
+    fn aria_value(mut self, value: impl Into<SharedString>) -> Self {
+        self.interactivity()
+            .accessible_properties()
+            .set_value(value.into().as_str());
+        self
+    }
+
+    /// Report the element's current numeric value.
+    fn aria_numeric_value(mut self, value: f64) -> Self {
+        self.interactivity()
+            .accessible_properties()
+            .set_numeric_value(value);
+        self
+    }
+
+    /// Report the lower bound of the element's numeric value.
+    fn aria_min_numeric_value(mut self, value: f64) -> Self {
+        self.interactivity()
+            .accessible_properties()
+            .set_min_numeric_value(value);
+        self
+    }
+
+    /// Report the upper bound of the element's numeric value.
+    fn aria_max_numeric_value(mut self, value: f64) -> Self {
+        self.interactivity()
+            .accessible_properties()
+            .set_max_numeric_value(value);
+        self
+    }
+
+    /// Report the step size for the element's numeric value.
+    fn aria_numeric_value_step(mut self, step: f64) -> Self {
+        self.interactivity()
+            .accessible_properties()
+            .set_numeric_value_step(step);
+        self
+    }
+
+    /// Report whether the element is expanded.
+    fn aria_expanded(mut self, expanded: bool) -> Self {
+        self.interactivity()
+            .accessible_properties()
+            .set_expanded(expanded);
+        self
+    }
+
+    /// Report whether the element is selected.
+    fn aria_selected(mut self, selected: bool) -> Self {
+        self.interactivity()
+            .accessible_properties()
+            .set_selected(selected);
+        self
+    }
+
+    /// Report the toggle state of the element.
+    fn aria_toggled(mut self, toggled: crate::accesskit::Toggled) -> Self {
+        self.interactivity()
+            .accessible_properties()
+            .set_toggled(toggled.into());
+        self
+    }
+
+    /// Report whether the element is disabled and suppress accessibility actions while disabled.
+    fn aria_disabled(mut self, disabled: bool) -> Self {
+        let properties = self.interactivity().accessible_properties();
+        if disabled {
+            properties.set_disabled();
+        } else {
+            properties.clear_disabled();
+        }
+        self
+    }
+
     /// Assign this element to a group of elements that can be styled together
     fn group(mut self, group: impl Into<SharedString>) -> Self {
         self.interactivity().group = Some(group.into());
@@ -1113,6 +1210,18 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Handle an accessibility action on this identified element. A `Click` handler takes
+    /// precedence over regular click listeners for accessibility requests.
+    fn on_a11y_action(
+        mut self,
+        action: crate::AccessibleAction,
+        listener: impl Fn(Option<&crate::accesskit::ActionData>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.interactivity()
+            .accessible_action_listeners
+            .push((action.into(), Rc::new(listener)));
+        self
+    }
 
     /// Set this element to focusable.
     fn focusable(mut self) -> Self {
@@ -2635,6 +2744,8 @@ impl IntoElement for Div {
 #[derive(Default)]
 pub struct Interactivity {
     pub(crate) accessibility_role: crate::Role,
+    pub(crate) accessible_properties: Option<Rc<native_accesskit::Node>>,
+    pub(crate) accessible_action_listeners: Vec<(native_accesskit::Action, AccessibleActionListener)>,
     /// The element ID of the element. In id is required to support a stateful subset of the interactivity such as on_click.
     pub element_id: Option<ElementId>,
     /// Whether the element was clicked. This will only be present after layout.
@@ -3051,6 +3162,15 @@ impl Interactivity {
                     return ((), element_state);
                 }
 
+                if let Some(control) = window.next_frame.accessible_controls.last_mut()
+                    && Some(&control.element) == global_id
+                {
+                    control.properties = self.accessible_properties.clone();
+                    control.focus = self.tracked_focus_handle.clone();
+                    control.listeners = self.click_listeners.clone();
+                    control.action_listeners = mem::take(&mut self.accessible_action_listeners);
+                }
+
                 let mut tab_group = None;
                 if self.tab_group {
                     tab_group = self.tab_index;
@@ -3093,12 +3213,6 @@ impl Interactivity {
                                                 );
                                             }
 
-                                            if let Some(control) = window.next_frame.accessible_controls.last_mut()
-                                                && Some(&control.element) == global_id
-                                            {
-                                                control.focus = self.tracked_focus_handle.clone();
-                                                control.listeners = self.click_listeners.clone();
-                                            }
                                             self.paint_mouse_listeners(
                                                 hitbox,
                                                 element_state.as_mut(),
