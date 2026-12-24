@@ -42,6 +42,7 @@ pub(crate) struct SurfaceHealth {
     /// nothing downstream can tell a stale swapchain from a good one.
     needs_configure: bool,
     failing: Option<Failing>,
+    occluded_until: Option<Instant>,
 }
 
 impl SurfaceHealth {
@@ -61,6 +62,25 @@ impl SurfaceHealth {
     /// Whether the swapchain may be tried at `now`.
     pub(crate) fn due(&self, now: Instant) -> bool {
         self.failing.is_none_or(|failing| now >= failing.retry_at)
+    }
+
+    // The threaded compositor parks unpresented packets itself. Only the
+    // inline driver needs to withhold frame credit while the window is hidden.
+    pub(crate) fn inline_frame_due(&self, now: Instant) -> bool {
+        self.due(now) && self.occluded_until.is_none_or(|until| now >= until)
+    }
+
+    pub(crate) fn occluded_until(&self) -> Option<Instant> {
+        self.occluded_until
+    }
+
+    pub(crate) fn occluded(&mut self, now: Instant) {
+        // Some platforms never send a reveal event, so still probe periodically.
+        self.occluded_until = Some(now + Duration::from_millis(100));
+    }
+
+    pub(crate) fn revealed(&mut self) -> bool {
+        self.occluded_until.take().is_some()
     }
 
     /// Something failed at `now`: wait before trying again. Returns the run
@@ -89,6 +109,7 @@ impl SurfaceHealth {
 
     /// An image was acquired. Returns the run this ended, if any.
     pub(crate) fn succeeded(&mut self, now: Instant) -> Option<Run> {
+        self.occluded_until = None;
         self.failing.take().map(|failing| Run {
             attempts: failing.attempts,
             lasted: now.duration_since(failing.since),
@@ -99,6 +120,33 @@ impl SurfaceHealth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn occlusion_defers_only_inline_frames_until_reveal_or_retry() {
+        let mut health = SurfaceHealth::default();
+        let now = Instant::now();
+        health.occluded(now);
+        assert!(health.due(now));
+        assert_eq!(
+            health.occluded_until(),
+            Some(now + Duration::from_millis(100))
+        );
+        assert!(!health.inline_frame_due(now + Duration::from_millis(99)));
+        assert!(health.inline_frame_due(now + Duration::from_millis(100)));
+        assert!(health.revealed());
+        assert!(health.inline_frame_due(now));
+        assert!(!health.revealed());
+
+        health.occluded(now);
+        assert!(health.succeeded(now + Duration::from_millis(100)).is_none());
+        assert!(health.occluded_until().is_none());
+
+        health.occluded(now);
+        health.failed(now);
+        assert!(health.revealed());
+        assert!(!health.inline_frame_due(now));
+        assert!(health.inline_frame_due(now + FIRST_DELAY));
+    }
 
     #[test]
     fn a_new_configuration_blocks_acquiring_until_it_succeeds() {

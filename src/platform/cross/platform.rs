@@ -1562,6 +1562,8 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
             let due_at = last_requested_at
                 .get()
                 .map_or(now, |last| last + FRAME_POLL_INTERVAL);
+            // Withholding frame credit alone still wakes the UI at the frame poll rate.
+            let due_at = window.occluded_until().map_or(due_at, |retry| due_at.max(retry));
             if due_at <= now {
                 last_requested_at.set(Some(now));
                 next_wake = next_wake.min(now + FRAME_POLL_INTERVAL);
@@ -1792,6 +1794,10 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                     .invoke_mut(&window.0.state.callbacks.on_resize, |cb| {
                         cb(size, scale_factor);
                     });
+            }
+
+            winit::event::WindowEvent::Occluded(false) => {
+                window.surface_revealed();
             }
 
             winit::event::WindowEvent::Moved(_) => {

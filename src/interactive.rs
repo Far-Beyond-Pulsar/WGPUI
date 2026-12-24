@@ -242,7 +242,12 @@ pub enum Orientation { Horizontal, Vertical }
 
 #[allow(missing_docs)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AccessibleAction { Click, Increment, Decrement }
+pub enum AccessibleAction {
+    Click,
+    Increment,
+    Decrement,
+    SetValue,
+}
 
 impl Default for ClickEvent {
     fn default() -> Self {

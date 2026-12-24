@@ -384,12 +384,12 @@ impl Compositor {
     /// Whether the window may build a frame now: the compositor took the
     /// last one (credit pacing, design 5.6). Asking and getting `false`
     /// makes the compositor wake the window when it takes it. Inline: not
-    /// while the swapchain waits to be tried again, so a busy GPU does not
-    /// make the window build frames it cannot show.
+    /// while the swapchain waits to be tried again, so a busy GPU or an
+    /// occluded surface does not cause repeated builds of invisible frames.
     pub(crate) fn frame_credit(&self, key: WindowKey) -> bool {
         match self {
             Self::Inline(_) => self
-                .with_target(key, |target| target.renderer().surface_due())
+                .with_target(key, |target| target.renderer().inline_frame_due())
                 .unwrap_or(true),
             Self::Threaded(threaded) => threaded.frame_credit(key),
         }

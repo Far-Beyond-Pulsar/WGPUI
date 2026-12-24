@@ -291,6 +291,20 @@ impl CrossWindow {
         self.0.compositor.frame_credit(self.0.compositor_key)
     }
 
+    pub(crate) fn occluded_until(&self) -> Option<crate::time_ext::Instant> {
+        self.with_compositor(|target| target.renderer().occluded_until())
+            .flatten()
+    }
+
+    pub(crate) fn surface_revealed(&self) {
+        if self
+            .with_compositor(|target| target.renderer_mut().surface_revealed())
+            .unwrap_or(false)
+        {
+            self.window().request_redraw();
+        }
+    }
+
     /// The window's client area changed to `size` (physical, non-zero).
     pub(crate) fn resized(&self, size: winit::dpi::PhysicalSize<u32>) {
         let key = self.0.compositor_key;

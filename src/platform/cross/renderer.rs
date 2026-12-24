@@ -1968,8 +1968,20 @@ impl WgpuRenderer {
 
     /// Whether the swapchain may be tried now: `false` while it waits out a
     /// failure (see [`SurfaceHealth`]).
-    pub(crate) fn surface_due(&self) -> bool {
+    fn surface_due(&self) -> bool {
         self.surface_health.due(crate::time_ext::Instant::now())
+    }
+
+    pub(crate) fn inline_frame_due(&self) -> bool {
+        self.surface_health.inline_frame_due(crate::time_ext::Instant::now())
+    }
+
+    pub(crate) fn occluded_until(&self) -> Option<crate::time_ext::Instant> {
+        self.surface_health.occluded_until()
+    }
+
+    pub(crate) fn surface_revealed(&mut self) -> bool {
+        self.surface_health.revealed()
     }
 
     /// Back off after a swapchain failure, logging it now and then.
@@ -2535,7 +2547,11 @@ impl WgpuRenderer {
                     ),
                 }
             }
-            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => {}
+            CurrentSurfaceTexture::Timeout => {}
+            CurrentSurfaceTexture::Occluded => {
+                crate::render_stats::count("surface: occluded");
+                self.surface_health.occluded(crate::time_ext::Instant::now());
+            }
             status => {
                 // Validation can also mean the device is lost. Reconfiguring
                 // that device only repeats the failure; its callback logs why.
@@ -4819,6 +4835,7 @@ impl WgpuRenderer {
 
     pub fn update_drawable_size(&mut self, size: geometry::Size<DevicePixels>) {
         self.needs_full_redraw = true;
+        self.surface_health.revealed();
         self.surface_configuration.width = size.width.0 as u32;
         self.surface_configuration.height = size.height.0 as u32;
         self.reconfigure_surface();
