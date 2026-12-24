@@ -3407,6 +3407,18 @@ impl Window {
         subscription
     }
 
+    /// Runs one snapshot of the next-frame callback queue and returns the number of callbacks run.
+    /// Callbacks queued during this call remain pending for the next frame. This does not draw.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn simulate_next_frame(&mut self, cx: &mut App) -> usize {
+        let callbacks = self.next_frame_callbacks.take();
+        let count = callbacks.len();
+        for callback in callbacks {
+            callback(self, cx);
+        }
+        count
+    }
+
     /// Asynchronously capture the last presented bounds of an element.
     ///
     /// Call this before changing the element's visibility or active tab. The
@@ -6724,6 +6736,16 @@ impl Window {
         });
     }
 
+    /// Returns the backgrounds of quads recorded directly in the most recently drawn scene.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn painted_quad_backgrounds(&self) -> impl Iterator<Item = Background> + '_ {
+        self.rendered_frame
+            .scene
+            .quads
+            .iter()
+            .map(|quad| quad.background)
+    }
+
     /// Paint a backdrop filter into the scene for the next frame at the current z-index. The
     /// renderer blurs the content already painted behind `bounds` and composites the result
     /// into the rounded rectangle described by `bounds` and `corner_radii` — the CSS
@@ -9983,6 +10005,61 @@ mod test {
         }
     }
 
+    #[gpui::test]
+    fn simulated_frames_run_one_callback_snapshot_and_expose_painted_colors(cx: &mut TestAppContext) {
+        struct ColorView(crate::Hsla);
+
+        impl crate::Render for ColorView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl crate::IntoElement {
+                crate::div().size_full().bg(self.0)
+            }
+        }
+
+        let window = cx.open_window(size(px(100.), px(100.)), |_, _| ColorView(crate::red()));
+        let root = window.root(cx).expect("color view root");
+        let window: crate::AnyWindowHandle = window.into();
+        window
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear();
+                assert!(
+                    window
+                        .painted_quad_backgrounds()
+                        .any(|background| background == crate::red().into())
+                );
+
+                window.on_next_frame(move |window, cx| {
+                    root.update(cx, |view, cx| {
+                        view.0 = crate::blue();
+                        cx.notify();
+                    });
+                    window.on_next_frame(move |_, cx| {
+                        root.update(cx, |view, cx| {
+                            view.0 = crate::green();
+                            cx.notify();
+                        });
+                    });
+                });
+
+                assert_eq!(window.simulate_next_frame(cx), 1);
+                window.draw(cx).clear();
+                assert!(
+                    window
+                        .painted_quad_backgrounds()
+                        .any(|background| background == crate::blue().into())
+                );
+
+                assert_eq!(window.simulate_next_frame(cx), 1);
+                window.draw(cx).clear();
+                assert!(
+                    window
+                        .painted_quad_backgrounds()
+                        .any(|background| background == crate::green().into())
+                );
+                assert_eq!(window.simulate_next_frame(cx), 0);
+            })
+            .expect("test window update");
+    }
+
     /// A stored reuse range that has outlived its array must be reported as
     /// invalid, not sliced. This is the guard standing between a stale range and
     /// the `range end index N out of range for slice of length M` abort in
@@ -10262,14 +10339,7 @@ mod test {
     /// `request_animation_frame` is invisible to tests.
     fn pump_next_frame_callbacks(cx: &mut TestAppContext, window: crate::AnyWindowHandle) -> bool {
         let ran = window
-            .update(cx, |_, window, cx| {
-                let callbacks = window.next_frame_callbacks.take();
-                let ran = !callbacks.is_empty();
-                for callback in callbacks {
-                    callback(window, cx);
-                }
-                ran
-            })
+            .update(cx, |_, window, cx| window.simulate_next_frame(cx) > 0)
             .unwrap();
         cx.run_until_parked();
         ran
