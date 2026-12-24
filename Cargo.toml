@@ -178,8 +178,8 @@ core-video = "0.5.2"
 dispatch2 = "0.3"
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer"] }
 objc2 = "0.5"
-objc2-app-kit = { version = "0.2", features = ["NSApplication", "NSImage"] }
-objc2-foundation = { version = "0.2", features = ["NSData", "NSAppleEventDescriptor", "NSAppleEventManager", "NSURL", "NSString"] }
+objc2-app-kit = { version = "0.2", features = ["NSApplication", "NSImage", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.2", features = ["NSData", "NSAppleEventDescriptor", "NSAppleEventManager", "NSDictionary", "NSString", "NSURL", "NSUserDefaults"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 accesskit_winit = { version = "0.34.3", default-features = false, features = ["accesskit_unix", "async-io"] }

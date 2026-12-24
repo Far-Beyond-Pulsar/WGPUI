@@ -142,6 +142,70 @@ impl CrossWindow {
     }
 
     #[cfg(target_os = "macos")]
+    fn perform_macos_titlebar_double_click(window: &winit::window::Window) {
+        use objc2::{
+            msg_send,
+            runtime::{AnyObject, NSObjectProtocol},
+            sel,
+        };
+        use objc2_app_kit::{NSView, NSWindowStyleMask};
+        use objc2_foundation::{NSGlobalDomain, NSString, NSUserDefaults, ns_string};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use winit::platform::macos::WindowExtMacOS;
+
+        if window.fullscreen().is_some() || window.simple_fullscreen() {
+            return;
+        }
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+            return;
+        };
+        // SAFETY: winit owns the view while the handle is borrowed and exposes its
+        // AppKit handle only on the main thread.
+        let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+        let Some(window) = view.window() else {
+            return;
+        };
+        let style = window.styleMask();
+        if !window.isVisible() || style.contains(NSWindowStyleMask::FullScreen) {
+            return;
+        }
+
+        // Read the system-wide setting without an application-domain override.
+        // SAFETY: NSGlobalDomain and the key are valid Foundation strings.
+        let action = unsafe {
+            NSUserDefaults::standardUserDefaults()
+                .persistentDomainForName(NSGlobalDomain)
+                .and_then(|domain| domain.objectForKey(ns_string!("AppleActionOnDoubleClick")))
+        };
+        let is_action =
+            |name: &NSString| action.as_deref().is_some_and(|action| name.isEqual(action));
+        if is_action(ns_string!("None")) {
+            return;
+        }
+        if is_action(ns_string!("Minimize")) {
+            if style.contains(NSWindowStyleMask::Miniaturizable) {
+                window.miniaturize(None);
+            }
+            return;
+        }
+        if !style.contains(NSWindowStyleMask::Resizable) {
+            return;
+        }
+
+        if is_action(ns_string!("Fill")) && window.respondsToSelector(sel!(_zoomFill:)) {
+            // SAFETY: AppKit implements this action on supported versions and accepts a nil sender.
+            // Its Fill action honors the system's tiled-window margins.
+            let _: () = unsafe { msg_send![&*window, _zoomFill: None::<&AnyObject>] };
+        } else {
+            // "Maximize" and the default use AppKit's zoom/restore behavior.
+            window.zoom(None);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     fn defer_window_action(&self, action: fn(&winit::window::Window)) {
         // AppKit runs zoom synchronously. The foreground executor drains inside
         // winit's event handler, where nested resize events queue and redraws
@@ -744,6 +808,20 @@ impl PlatformWindow for CrossWindow {
         self.defer_window_action(|window| window.set_maximized(!window.is_maximized()));
         #[cfg(not(target_os = "macos"))]
         self.window().set_maximized(!self.window().is_maximized());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn titlebar_double_click(&self) {
+        use winit::platform::macos::WindowExtMacOS;
+
+        if super::platform::quiet_windows()
+            || self.is_fullscreen()
+            || self.window().simple_fullscreen()
+        {
+            return;
+        }
+
+        self.defer_window_action(Self::perform_macos_titlebar_double_click);
     }
 
     fn toggle_fullscreen(&self) {
