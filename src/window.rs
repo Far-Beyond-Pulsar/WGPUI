@@ -2342,10 +2342,9 @@ impl Window {
                 if (invalidator.is_dirty() || request_frame_options.force_render)
                     && !request_frame_options.frame_credit
                 {
-                    // Threaded compositor: the last frame is not taken yet.
-                    // Building another would only replace it; the window
-                    // stays dirty and the compositor wakes it on taking it.
-                    crate::render_stats::count("window: draw deferred (compositor has the last frame)");
+                    // Leave the redraw pending until the compositor can take
+                    // another frame or the surface is ready to retry.
+                    crate::render_stats::count("window: draw deferred (no compositor credit)");
                 } else if invalidator.is_dirty() || request_frame_options.force_render {
                     crate::ui_frame_signal::mark_ui_frame_begin();
                     crate::render_stats::count("window: full draw");
