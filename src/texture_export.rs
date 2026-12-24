@@ -246,6 +246,7 @@ fn record_one(
             } else {
                 std::slice::from_ref(&linear)
             },
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             format: Some(linear),

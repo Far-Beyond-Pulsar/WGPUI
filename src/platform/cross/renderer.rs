@@ -1736,6 +1736,7 @@ impl FrameTexture {
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         Self { texture, view }
@@ -1880,7 +1881,7 @@ impl WgpuRenderer {
         let format = surface_capabilities
             .formats
             .iter()
-            .find(|f| !f.is_srgb())
+            .find(|f| !f.has_srgb_suffix())
             .copied()
             .unwrap_or(surface_capabilities.formats[0]);
 
@@ -2081,6 +2082,7 @@ impl WgpuRenderer {
             format: self.surface_configuration.format,
             usage: self.surface_configuration.usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     }
 
@@ -2635,6 +2637,7 @@ impl WgpuRenderer {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         crate::render_stats::count("layer: texture allocated");

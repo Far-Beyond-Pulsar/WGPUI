@@ -21,4 +21,4 @@ profiling_api = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling" 
 gpui-ce = { path = "..", features = ["inspector", "flamegraph"] }
 # wgpu with every backend Pulsar's renderer (Helio) and the framework use, so there is one wgpu:
 # the Helio and SceneDB libraries link it through this one.
-wgpu = { version = "30", features = ["vulkan", "vulkan-portability", "metal", "dx12", "static-dxc", "gles", "webgpu", "wgsl"] }
+wgpu = { version = "31", features = ["vulkan", "vulkan-portability", "metal", "dx12", "static-dxc", "gles", "webgpu", "wgsl"] }

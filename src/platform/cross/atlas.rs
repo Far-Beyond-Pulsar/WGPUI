@@ -438,6 +438,7 @@ impl WgpuAtlasState {
                 format,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
 
         let texture_raw_view = texture_raw.create_view(&wgpu::TextureViewDescriptor {
@@ -450,6 +451,7 @@ impl WgpuAtlasState {
             mip_level_count: None,
             base_array_layer: 0,
             array_layer_count: None,
+            swizzle: wgpu::TextureComponentSwizzle::default(),
         });
 
         let texture_list = &mut self.storage[texture_kind];
