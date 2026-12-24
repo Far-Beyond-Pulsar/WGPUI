@@ -234,7 +234,7 @@ impl<'a, T: 'static> Context<'a, T> {
         if crate::render_stats::external_enabled() {
             let location = std::panic::Location::caller();
             crate::render_stats::external_record_if_slow(
-                Some(std::time::Instant::now()),
+                Some(crate::time_ext::Instant::now()),
                 std::time::Duration::ZERO,
                 || {
                     format!(

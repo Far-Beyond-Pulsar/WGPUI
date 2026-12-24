@@ -183,6 +183,15 @@ impl PlatformAtlas for WgpuAtlas {
         };
 
         let mut atlas = self.0.lock();
+        let max_side = atlas.context.device.limits().max_texture_dimension_2d;
+        let (size, bytes) = if size.width.0.max(size.height.0) as u32 > max_side {
+            drop(atlas);
+            let shrunk = shrink_to_fit(size, &bytes, key.texture_kind(), max_side)?;
+            atlas = self.0.lock();
+            shrunk
+        } else {
+            (size, bytes)
+        };
         // Someone else may have made the tile meanwhile; theirs stands.
         if let Some(tile) = atlas.tiles_by_key.get(key) {
             return Ok(Some(tile.clone()));
@@ -239,6 +248,52 @@ impl PlatformAtlas for WgpuAtlas {
             }
         }
     }
+}
+
+/// `bytes` scaled down, keeping its proportions, so that neither side is longer
+/// than `max_side`: a tile is stretched over the bounds it is painted in, so an
+/// image larger than any texture still shows, with less detail.
+fn shrink_to_fit(
+    size: Size<DevicePixels>,
+    bytes: &[u8],
+    texture_kind: AtlasTextureKind,
+    max_side: u32,
+) -> anyhow::Result<(Size<DevicePixels>, std::borrow::Cow<'static, [u8]>)> {
+    fn shrink<P: image::Pixel<Subpixel = u8> + 'static>(
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+        new_width: u32,
+        new_height: u32,
+    ) -> Option<Vec<u8>> {
+        let image = image::ImageBuffer::<P, &[u8]>::from_raw(width, height, bytes)?;
+        let filter = image::imageops::FilterType::Triangle;
+        Some(image::imageops::resize(&image, new_width, new_height, filter).into_raw())
+    }
+
+    let (width, height) = (size.width.0 as u32, size.height.0 as u32);
+    let scale = max_side as f64 / width.max(height) as f64;
+    let shrink_side = |side: u32| ((side as f64 * scale) as u32).clamp(1, max_side);
+    let (new_width, new_height) = (shrink_side(width), shrink_side(height));
+    log::warn!(
+        "a {width}x{height} image is larger than a texture can be; drawn at {new_width}x{new_height}"
+    );
+    let pixels = match texture_kind {
+        AtlasTextureKind::Monochrome => {
+            shrink::<image::Luma<u8>>(width, height, bytes, new_width, new_height)
+        }
+        AtlasTextureKind::Polychrome => {
+            shrink::<image::Rgba<u8>>(width, height, bytes, new_width, new_height)
+        }
+    }
+    .ok_or_else(|| anyhow::anyhow!("{} bytes are too few for {width}x{height}", bytes.len()))?;
+    Ok((
+        Size {
+            width: DevicePixels(new_width as i32),
+            height: DevicePixels(new_height as i32),
+        },
+        pixels.into(),
+    ))
 }
 
 /// Whether emptied pages wait for [`WgpuAtlas::reclaim`] (the default) or are
@@ -656,5 +711,55 @@ impl From<etagere::Rectangle> for Bounds<DevicePixels> {
             origin: rectangle.min.into(),
             size: rectangle.size().into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use image::{Frame, Rgba, RgbaImage};
+
+    use crate::headless::HeadlessWindow;
+    use crate::{
+        Context, IntoElement, ObjectFit, ParentElement, Render, RenderImage, Styled, StyledImage,
+        TestAppContext, Window, div, img, px, size,
+    };
+
+    struct Picture(Arc<RenderImage>);
+
+    impl Render for Picture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().child(
+                img(self.0.clone())
+                    .w(px(200.))
+                    .h(px(100.))
+                    .object_fit(ObjectFit::Fill),
+            )
+        }
+    }
+
+    /// Wider than any GPU's textures. It used to fail validation, which ends
+    /// the process.
+    #[gpui::test]
+    fn an_image_too_large_for_a_texture_is_drawn_smaller(cx: &mut TestAppContext) {
+        const WIDTH: u32 = 40_000;
+        const GREEN: Rgba<u8> = Rgba([0, 255, 0, 255]);
+        const WHITE: Rgba<u8> = Rgba([255; 4]);
+        let image = RgbaImage::from_fn(WIDTH, 40, |x, _| if x < WIDTH / 2 { GREEN } else { WHITE });
+        let image = Arc::new(RenderImage::new([Frame::new(image)]));
+
+        let window = cx.open_window(size(px(200.), px(100.)), move |_, _| Picture(image));
+        let Some(headless) = HeadlessWindow::attach(window, cx) else {
+            return;
+        };
+        let pixels = headless.presented();
+        let (width, height) = headless.size();
+        let pixel = |x: u32| {
+            let index = ((height / 2 * width + x) * 4) as usize;
+            &pixels[index..index + 4]
+        };
+        assert_eq!(pixel(width / 4), GREEN.0);
+        assert_eq!(pixel(width * 3 / 4), WHITE.0);
     }
 }

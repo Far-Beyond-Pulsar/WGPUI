@@ -2,14 +2,16 @@
 //!
 //! This example demonstrates different styling approaches in GPUI:
 //!
-//! 1. Interactive states - hover, active, focus, focus_visible
+//! 1. Interactive states - hover, active, focus, focus_visible, and transitions between them
 //! 2. Conditional styling - when, when_some, map
 //! 3. Theming patterns - using Colors for consistent styling
 
 use gpui::{
-    App, Application, Bounds, Colors, Context, FocusHandle, Hsla, KeyBinding, Menu, MenuItem,
-    Render, Rgba, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
+    Animation, App, Application, Bounds, Colors, Context, FocusHandle, Hsla, KeyBinding, Menu,
+    MenuItem, Render, Rgba, Window, WindowBounds, WindowOptions, actions, div, ease_out_quint,
+    prelude::*, px, rgb, size,
 };
+use std::time::Duration;
 
 actions!(styling_example, [Quit, Tab, TabPrev]);
 
@@ -36,6 +38,7 @@ fn interactive_button(
         .text_sm()
         .hover(move |style| style.bg(accent_hover))
         .active(move |style| style.bg(accent_active))
+        .transition(Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()))
         .child(label)
 }
 
@@ -221,6 +224,7 @@ fn card_with_group_hover(
         .border_color(border)
         .cursor_pointer()
         .hover(move |style| style.border_color(accent))
+        .transition(Animation::new(Duration::from_millis(300)))
         .child(
             div()
                 .flex()

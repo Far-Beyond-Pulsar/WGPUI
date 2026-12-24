@@ -1,6 +1,6 @@
 use crate::{
     AnyElement, AnyEntity, AnyWeakEntity, App, Bounds, ContentMask, Context, Element,
-    ElementGeometry, ElementId, Entity, EntityId, GlobalElementId, InspectorElementId, IntoElement,
+    ElementId, Entity, EntityId, GlobalElementId, InspectorElementId, IntoElement,
     LayerPolicy, LayoutId, Pixels, Render, Style, StyleRefinement,
     TextStyle, WeakEntity,
 };

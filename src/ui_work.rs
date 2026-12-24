@@ -187,12 +187,6 @@ impl Drop for UiWorkGuard {
     }
 }
 
-/// The name a listener is reported by: its own type, which for a closure is
-/// the function that wrote it.
-pub(crate) fn listener_label<L: ?Sized>() -> &'static str {
-    std::any::type_name::<L>()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

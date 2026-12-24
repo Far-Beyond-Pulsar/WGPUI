@@ -17,9 +17,10 @@
 
 use crate::instance::{ElementInstance, SiblingSegments};
 use crate::layer::LayerItem;
+use crate::time_ext::Instant;
 use crate::util::ResultExt;
 use crate::{
-    AbsoluteLength, Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, Bounds, ClickEvent,
+    AbsoluteLength, Action, Animation, AnyDrag, AnyElement, AnyTooltip, AnyView, App, Bounds, ClickEvent,
     ContentMask, DispatchPhase, Display, Element, ElementGeometry, ElementId, Entity, EntityId,
     FocusHandle, FrameEffectCallback, Global, GlobalElementId, Hitbox, HitboxBehavior, HitboxId,
     InspectorElementId, InstanceKey, IntoElement, Invalidation, IsZero, KeyContext, KeyDownEvent,
@@ -47,7 +48,7 @@ use std::{
     time::Duration,
 };
 
-use super::ImageCacheProvider;
+use super::{ImageCacheProvider, transition::StyleTransition};
 
 const DRAG_THRESHOLD: f64 = 2.;
 const TOOLTIP_SHOW_DELAY: Duration = Duration::from_millis(500);
@@ -1239,7 +1240,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// [`crate::layer::auto_layers_enabled`] for exactly what this does and
     /// does not buy on its own, and `docs/scroll-free-by-default.md` for the
     /// reasoning. In short: this is the *safe* half of "scroll should be
-    /// free" (instance reconciliation, persistent layout, local ordering for
+    /// free" (instance reconciliation, local ordering for
     /// this subtree — real wins with no correctness claim attached). It does
     /// NOT auto-enable the texture-retained overscroll buffer
     /// (`.layer_with_policy(LayerPolicy { overdraw_margin, .. })`), which
@@ -1268,6 +1269,25 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         Self: Sized,
     {
         self.interactivity().active_style = Some(Box::new(f(StyleRefinement::default())));
+        self
+    }
+
+    /// Change gradually, over the duration and with the easing of `animation`,
+    /// when the style of this element does: under the pointer, pressed, focused
+    /// or because it is rendered with another one.
+    ///
+    /// This covers the background, the border color, the shadows and the
+    /// opacity. Everything else changes at once, and so do gradients. An element
+    /// appears with the style it has, without a transition.
+    ///
+    /// The view that has the element is rendered for each frame of the
+    /// transition, so put many such elements in views of their own, or in ones
+    /// that are [cached](crate::AnyView::cached).
+    fn transition(mut self, animation: Animation) -> Self
+    where
+        Self: Sized,
+    {
+        self.interactivity().transition = Some(animation);
         self
     }
 
@@ -1587,12 +1607,6 @@ enum ChildReconciliation {
         bounds: Bounds<Pixels>,
         content_mask: ContentMask<Pixels>,
         accessed_entities: FxHashSet<EntityId>,
-        /// This child's own Taffy node for this frame (#93) — whatever
-        /// `request_layout.child_layout_ids[i]` already resolved to, whether
-        /// freshly created or itself reused. Carried through rather than
-        /// re-derived so `ElementInstance::layout` always names the node this
-        /// frame actually used, matching every other field here.
-        layout: LayoutId,
     },
 }
 
@@ -1663,28 +1677,10 @@ impl Element for Div {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut child_layout_ids = SmallVec::new();
 
-        // #93: computed up front, before `self.interactivity` is borrowed by
-        // the `request_layout` call below — `Element::diff_key` takes `&self`
-        // as a whole (it reads `self.children` too, for the recursive
-        // fingerprint), which would conflict with that call's own `&mut
-        // self.interactivity` borrow if computed from inside it.
-        let diff_key = self.diff_key(window);
-
         let image_cache = self
             .image_cache
             .as_mut()
             .map(|provider| provider.provide(window, cx));
-
-        // #93: same identity this div would use as a `.layer()` root for
-        // `prepaint`/`paint` (see `Div::prepaint`'s `layer_key`) — computed
-        // here too so `layout_layer_stack` can mirror `hitbox_layer_stack`'s
-        // scoping one phase earlier.
-        let layer_key = self
-            .interactivity
-            .layer
-            .as_ref()
-            .zip(global_id)
-            .map(|(_, global_id)| LayerKey::from_global_element_id(global_id));
 
         // Containment window (#96, docs/scroll-free-by-default.md §0.-2):
         // set up once, read-only, before anything below takes `&mut
@@ -1722,7 +1718,7 @@ impl Element for Div {
                 });
         let mut child_contained: SmallVec<[bool; 2]> = SmallVec::new();
 
-        let mut request = |window: &mut Window| {
+        let request = |window: &mut Window| {
             self.interactivity.request_layout(
                 global_id,
                 inspector_id,
@@ -1730,13 +1726,10 @@ impl Element for Div {
                 cx,
                 |style, window, cx| {
                     window.with_text_style(style.text_style().cloned(), |window| {
-                        let mut segments = SiblingSegments::default();
                         child_layout_ids = self
                             .children
                             .iter_mut()
-                            .enumerate()
-                            .map(|(index, child)| {
-                                let id = segments.segment(index, child.inner_id());
+                            .map(|child| {
                                 let contained_size = containment_window.as_mut().and_then(|w| {
                                     match w.decide(child.inner_estimated_size(window)) {
                                         super::scroll_buffer::ChildContainment::Contained(size) => {
@@ -1754,25 +1747,6 @@ impl Element for Div {
                                     // already knew for free. `prepaint`/`paint`
                                     // must also skip this child; see
                                     // `child_contained` above.
-                                    //
-                                    // Deliberately NOT cached across frames
-                                    // (a `Layer::contained_layouts`-style
-                                    // per-instance Taffy-node cache was tried
-                                    // and reverted): this closure's freshly
-                                    // built `child_layout_ids` is discarded
-                                    // whenever `request_layout_or_reuse`
-                                    // below decides the *container's own*
-                                    // node is reusable — in that case a
-                                    // cached placeholder id would be a live,
-                                    // "touched" Taffy node with no parent
-                                    // wiring it in, which a later frame's
-                                    // reuse attempt turns into a real crash
-                                    // (`invalid SlotMap key used` once the
-                                    // orphan is eventually swept and its slot
-                                    // recycled). Fresh insertion is correct;
-                                    // it just isn't free — see
-                                    // docs/scroll-free-by-default.md §0.-3
-                                    // for the measured cost this leaves open.
                                     window.request_layout(
                                         Style {
                                             size: Size {
@@ -1785,36 +1759,18 @@ impl Element for Div {
                                         cx,
                                     )
                                 } else {
-                                    // #93: pushed for the sole purpose of letting
-                                    // this child's own `request_layout` — several
-                                    // stack frames down, inside `child.request_layout`
-                                    // — resolve `window.current_instance_key()` to
-                                    // its own path when it reaches its own
-                                    // `request_layout_or_reuse` call. Mirrors
-                                    // `prepaint_reconciled_child`'s identical push,
-                                    // one phase earlier, for the identical reason.
-                                    window.with_instance_slot(id, |window| {
-                                        child.request_layout(window, cx)
-                                    })
+                                    child.request_layout(window, cx)
                                 }
                             })
                             .collect::<SmallVec<_>>();
 
-                        window.request_layout_or_reuse(
-                            diff_key.as_deref(),
-                            style,
-                            child_layout_ids.iter().copied(),
-                            cx,
-                        )
+                        window.request_layout(style, child_layout_ids.iter().copied(), cx)
                     })
                 },
             )
         };
 
-        let layout_id = window.with_image_cache(image_cache, |window| match layer_key {
-            Some(key) => window.with_layout_layer(key, request),
-            None => request(window),
-        });
+        let layout_id = window.with_image_cache(image_cache, request);
 
         (
             layout_id,
@@ -2187,7 +2143,11 @@ impl Element for Div {
         // limitation of this phase, not a correctness compromise — divs with
         // static styling, which dominate any real layer's subtree, still
         // benefit fully.
-        if self.interactivity.hover_style.is_some()
+        //
+        // One with a transition can look different although its authored style
+        // is the same, too.
+        if self.interactivity.transition.is_some()
+            || self.interactivity.hover_style.is_some()
             || self.interactivity.group_hover_style.is_some()
             || self.interactivity.active_style.is_some()
             || self.interactivity.group_active_style.is_some()
@@ -2257,7 +2217,7 @@ impl Element for Div {
 /// static-shaped tree still surfaces at every ancestor that has to decide
 /// whether it can skip its own `prepaint`/`paint`.
 ///
-/// A fix for a real bug (found while designing #93): the previous version of
+/// A fix for a real bug: the previous version of
 /// this key recorded only `Option<ElementId>` per slot — identity and type,
 /// never content. A `Div` with no id and static style, wrapping a `Text`
 /// child whose *content* changed, compared equal against last frame and
@@ -2593,7 +2553,6 @@ fn prepaint_reconciled_child(
             bounds,
             content_mask,
             accessed_entities,
-            layout: child_layout_id,
         }
     })
 }
@@ -2633,7 +2592,6 @@ fn paint_reconciled_child(
             bounds,
             content_mask,
             accessed_entities,
-            layout,
         } => {
             let paint_start = window.paint_index();
             let items_start = window.captured_len();
@@ -2657,7 +2615,6 @@ fn paint_reconciled_child(
                         content_mask,
                         items,
                         accessed_entities,
-                        layout,
                     },
                 );
             }
@@ -2705,6 +2662,7 @@ pub struct Interactivity {
     pub(crate) group_drag_over_styles: Vec<(TypeId, GroupStyle)>,
     pub(crate) active_style: Option<Box<StyleRefinement>>,
     pub(crate) group_active_style: Option<GroupStyle>,
+    pub(crate) transition: Option<Animation>,
     pub(crate) drag_over_styles: Vec<(
         TypeId,
         Box<dyn Fn(&dyn Any, &mut Window, &mut App) -> StyleRefinement>,
@@ -3044,7 +3002,25 @@ impl Interactivity {
                 let mut element_state =
                     element_state.map(|element_state| element_state.unwrap_or_default());
 
-                let style = self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
+                let mut style =
+                    self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
+                if let Some(element_state) = element_state.as_mut() {
+                    match self.transition.as_ref() {
+                        Some(animation) => {
+                            let changing = StyleTransition::advance(
+                                &mut element_state.transition,
+                                &mut style,
+                                animation,
+                                Instant::now(),
+                                bounds.intersects(&window.content_mask().bounds),
+                            );
+                            if changing {
+                                window.request_animation_frame();
+                            }
+                        }
+                        None => element_state.transition = None,
+                    }
+                }
 
                 // Phase 5 (issue #61): record this element's final, hover/
                 // focus/drag-inclusive resolved style for an in-progress
@@ -3059,7 +3035,7 @@ impl Interactivity {
                     window
                         .next_frame
                         .debug_bounds
-                        .insert(debug_selector.clone(), bounds);
+                        .push((debug_selector.clone(), bounds));
                 }
 
                 self.paint_hover_group_handler(window, cx);
@@ -3624,14 +3600,12 @@ impl Interactivity {
                 let build_tooltip = Rc::new(move |window: &mut Window, cx: &mut App| {
                     Some(((tooltip_builder.build)(window, cx), tooltip_is_hoverable))
                 });
-                // Use bounds instead of testing hitbox since this is called during prepaint.
                 let check_is_hovered_during_prepaint = Rc::new({
                     let pending_mouse_down = pending_mouse_down.clone();
-                    let source_bounds = hitbox.bounds;
+                    let hitbox = hitbox.clone();
                     move |window: &Window| {
                         pending_mouse_down.borrow().is_none()
-                            && source_bounds.contains(&window.mouse_position())
-                            && !window.is_bounds_occluded(source_bounds)
+                            && window.is_hovered_in_next_frame(&hitbox)
                     }
                 });
                 let check_is_hovered = Rc::new({
@@ -3927,11 +3901,10 @@ pub struct InteractiveElementState {
     pub(crate) focus_handle: Option<FocusHandle>,
     pub(crate) clicked_state: Option<Rc<RefCell<ElementClickedState>>>,
     pub(crate) hover_state: Option<Rc<RefCell<bool>>>,
-    pub(crate) drag_hover_state: Option<Rc<RefCell<HashMap<TypeId, bool>>>>,
-    pub(crate) mouse_enter_leave_state: Option<Rc<RefCell<bool>>>,
     pub(crate) pending_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
+    pub(crate) transition: Option<StyleTransition>,
 }
 
 /// Whether or not the element or a group that contains it is clicked by the mouse.
@@ -3968,19 +3941,21 @@ pub(crate) enum ActiveTooltip {
 
 pub(crate) fn clear_active_tooltip(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
-    window: &mut Window,
+    owner_view: EntityId,
+    cx: &mut App,
 ) {
     match active_tooltip.borrow_mut().take() {
-        None => {}
-        Some(ActiveTooltip::WaitingForShow { .. }) => {}
-        Some(ActiveTooltip::Visible { .. }) => window.refresh(),
-        Some(ActiveTooltip::WaitingForHide { .. }) => window.refresh(),
+        None | Some(ActiveTooltip::WaitingForShow { .. }) => {}
+        Some(ActiveTooltip::Visible { .. } | ActiveTooltip::WaitingForHide { .. }) => {
+            cx.notify(owner_view)
+        }
     }
 }
 
 pub(crate) fn clear_active_tooltip_if_not_hoverable(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
-    window: &mut Window,
+    owner_view: EntityId,
+    cx: &mut App,
 ) {
     let should_clear = match active_tooltip.borrow().as_ref() {
         None => false,
@@ -3990,7 +3965,7 @@ pub(crate) fn clear_active_tooltip_if_not_hoverable(
     };
     if should_clear {
         active_tooltip.borrow_mut().take();
-        window.refresh();
+        cx.notify(owner_view);
     }
 }
 
@@ -4015,6 +3990,9 @@ pub(crate) fn register_tooltip_mouse_handlers(
     check_is_hovered_during_prepaint: Rc<dyn Fn(&Window) -> bool>,
     window: &mut Window,
 ) {
+    // The view that has the element asks for the tooltip while it is
+    // prepainted, so it is the one to repaint when that changes.
+    let owner_view = window.current_view();
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
         let build_tooltip = build_tooltip.clone();
@@ -4022,6 +4000,8 @@ pub(crate) fn register_tooltip_mouse_handlers(
         move |_: &MouseMoveEvent, phase, window, cx| {
             handle_tooltip_mouse_move(
                 &active_tooltip,
+                tooltip_id,
+                owner_view,
                 &build_tooltip,
                 &check_is_hovered,
                 &check_is_hovered_during_prepaint,
@@ -4034,18 +4014,18 @@ pub(crate) fn register_tooltip_mouse_handlers(
 
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
-        move |_: &MouseDownEvent, _phase, window: &mut Window, _cx| {
+        move |_: &MouseDownEvent, _phase, window: &mut Window, cx| {
             if !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
-                clear_active_tooltip_if_not_hoverable(&active_tooltip, window);
+                clear_active_tooltip_if_not_hoverable(&active_tooltip, owner_view, cx);
             }
         }
     });
 
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
-        move |_: &ScrollWheelEvent, _phase, window: &mut Window, _cx| {
+        move |_: &ScrollWheelEvent, _phase, window: &mut Window, cx| {
             if !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
-                clear_active_tooltip_if_not_hoverable(&active_tooltip, window);
+                clear_active_tooltip_if_not_hoverable(&active_tooltip, owner_view, cx);
             }
         }
     });
@@ -4055,12 +4035,13 @@ pub(crate) fn register_tooltip_mouse_handlers(
 ///
 /// The mouse hovering logic also relies on being called from window prepaint in order to handle the
 /// case where the element the tooltip is on is not rendered - in that case its mouse listeners are
-/// also not registered. During window prepaint, the hitbox information is not available, so
-/// `check_is_hovered_during_prepaint` is used which bases the check off of the absolute bounds of
-/// the element.
+/// also not registered. During window prepaint, `Hitbox::is_hovered` still answers for the last
+/// frame, so `check_is_hovered_during_prepaint` asks about the one being built.
 ///
 fn handle_tooltip_mouse_move(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
+    tooltip_id: Option<TooltipId>,
+    owner_view: EntityId,
     build_tooltip: &Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
     check_is_hovered: &Rc<dyn Fn(&Window) -> bool>,
     check_is_hovered_during_prepaint: &Rc<dyn Fn(&Window) -> bool>,
@@ -4074,6 +4055,7 @@ fn handle_tooltip_mouse_move(
         None,
         CancelShow,
         ScheduleShow,
+        UpdateVisible,
     }
 
     let action = match active_tooltip.borrow().as_ref() {
@@ -4093,9 +4075,17 @@ fn handle_tooltip_mouse_move(
                 Action::CancelShow
             }
         }
-        // These are handled in check_visible_and_update.
-        Some(ActiveTooltip::Visible { .. }) | Some(ActiveTooltip::WaitingForHide { .. }) => {
-            Action::None
+        // What to do about these is decided in `check_visible_and_update`, in
+        // the frame asked for here.
+        Some(tooltip @ (ActiveTooltip::Visible { .. } | ActiveTooltip::WaitingForHide { .. })) => {
+            let stays = matches!(tooltip, ActiveTooltip::Visible { .. });
+            let is_hovered = check_is_hovered(window)
+                || tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window));
+            if is_hovered != stays && phase.bubble() {
+                Action::UpdateVisible
+            } else {
+                Action::None
+            }
         }
     };
 
@@ -4105,6 +4095,7 @@ fn handle_tooltip_mouse_move(
             // Cancel waiting to show tooltip when it is no longer hovered.
             active_tooltip.borrow_mut().take();
         }
+        Action::UpdateVisible => cx.notify(owner_view),
         Action::ScheduleShow => {
             let delayed_show_task = window.spawn(cx, {
                 let active_tooltip = active_tooltip.clone();
@@ -4115,18 +4106,24 @@ fn handle_tooltip_mouse_move(
                     cx.update(|window, cx| {
                         let new_tooltip =
                             build_tooltip(window, cx).map(|(view, tooltip_is_hoverable)| {
-                                let active_tooltip = active_tooltip.clone();
+                                // Weak: `active_tooltip` holds this closure.
+                                let active_tooltip = Rc::downgrade(&active_tooltip);
                                 ActiveTooltip::Visible {
                                     tooltip: AnyTooltip {
                                         view,
                                         mouse_position: window.mouse_position(),
                                         check_visible_and_update: Rc::new(
                                             move |tooltip_bounds, window, cx| {
+                                                let Some(active_tooltip) = active_tooltip.upgrade()
+                                                else {
+                                                    return false;
+                                                };
                                                 handle_tooltip_check_visible_and_update(
                                                     &active_tooltip,
                                                     tooltip_is_hoverable,
                                                     &check_is_hovered_during_prepaint,
                                                     tooltip_bounds,
+                                                    owner_view,
                                                     window,
                                                     cx,
                                                 )
@@ -4137,7 +4134,7 @@ fn handle_tooltip_mouse_move(
                                 }
                             });
                         *active_tooltip.borrow_mut() = new_tooltip;
-                        window.refresh();
+                        cx.notify(owner_view);
                     })
                     .ok();
                 }
@@ -4159,6 +4156,7 @@ fn handle_tooltip_check_visible_and_update(
     tooltip_is_hoverable: bool,
     check_is_hovered: &Rc<dyn Fn(&Window) -> bool>,
     tooltip_bounds: Bounds<Pixels>,
+    owner_view: EntityId,
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
@@ -4197,7 +4195,7 @@ fn handle_tooltip_check_visible_and_update(
 
     match action {
         Action::None => {}
-        Action::Hide => clear_active_tooltip(active_tooltip, window),
+        Action::Hide => clear_active_tooltip(active_tooltip, owner_view, cx),
         Action::ScheduleHide(tooltip) => {
             let delayed_hide_task = window.spawn(cx, {
                 let active_tooltip = active_tooltip.clone();
@@ -4206,7 +4204,7 @@ fn handle_tooltip_check_visible_and_update(
                         .timer(HOVERABLE_TOOLTIP_HIDE_DELAY)
                         .await;
                     if active_tooltip.borrow_mut().take().is_some() {
-                        cx.update(|window, _cx| window.refresh()).ok();
+                        cx.update(|_, cx| cx.notify(owner_view)).ok();
                     }
                 }
             });
@@ -4630,5 +4628,144 @@ impl ScrollHandle {
     /// Get the count of children for scrollable item.
     pub fn children_count(&self) -> usize {
         self.0.borrow().child_bounds.len()
+    }
+}
+
+#[cfg(test)]
+mod tooltip_tests {
+    use super::*;
+    use crate::{
+        AppContext as _, Context, Modifiers, Render, TestAppContext, VisualTestContext, div,
+        util::FluentBuilder as _,
+    };
+    use std::cell::Cell;
+
+    struct Tooltip;
+
+    impl Render for Tooltip {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size(px(20.))
+        }
+    }
+
+    /// A panel with one element that has a tooltip, at (50, 50).
+    #[derive(Default)]
+    struct Panel {
+        layer: bool,
+        background: bool,
+        covered: bool,
+    }
+
+    impl Render for Panel {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let panel = div()
+                .id("panel")
+                .absolute()
+                .left(px(50.))
+                .top(px(50.))
+                .size(px(200.))
+                .when(self.background, |panel| panel.bg(crate::white()))
+                .when(self.layer, |panel| panel.layer())
+                .child(
+                    div()
+                        .id("target")
+                        .size(px(40.))
+                        .tooltip(|_, cx| cx.new(|_| Tooltip).into()),
+                );
+            div().size_full().child(panel).when(self.covered, |root| {
+                root.child(div().absolute().size_full().occlude())
+            })
+        }
+    }
+
+    fn hover_target(cx: &mut VisualTestContext) -> bool {
+        cx.simulate_mouse_move(point(px(60.), px(60.)), None, Modifiers::default());
+        cx.executor().advance_clock(TOOLTIP_SHOW_DELAY);
+        cx.run_until_parked();
+        tooltip_shown(cx)
+    }
+
+    fn tooltip_shown(cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, _| window.tooltip_bounds.is_some())
+    }
+
+    #[gpui::test]
+    fn a_tooltip_shows_whatever_is_painted_under_its_element(cx: &mut TestAppContext) {
+        for (layer, background) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (_, cx) = cx.add_window_view(|_, _| Panel {
+                layer,
+                background,
+                covered: false,
+            });
+            assert!(
+                hover_target(cx),
+                "no tooltip with layer: {layer}, background: {background}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn a_tooltip_goes_away_when_something_covers_its_element(cx: &mut TestAppContext) {
+        let (panel, cx) = cx.add_window_view(|_, _| Panel::default());
+        assert!(hover_target(cx));
+
+        panel.update(cx, |panel, cx| {
+            panel.covered = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(!tooltip_shown(cx));
+    }
+
+    #[gpui::test]
+    fn a_tooltip_goes_away_when_the_mouse_leaves_its_element(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| Panel::default());
+        assert!(hover_target(cx));
+
+        cx.simulate_mouse_move(point(px(300.), px(300.)), None, Modifiers::default());
+        cx.run_until_parked();
+        assert!(!tooltip_shown(cx));
+    }
+
+    #[gpui::test]
+    fn a_tooltip_repaints_only_the_view_that_has_it(cx: &mut TestAppContext) {
+        struct Sibling(Rc<Cell<usize>>);
+
+        impl Render for Sibling {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div()
+            }
+        }
+
+        struct Root {
+            panel: Entity<Panel>,
+            sibling: Entity<Sibling>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let whole = StyleRefinement::default().absolute().size_full();
+                div()
+                    .size_full()
+                    .child(AnyView::from(self.sibling.clone()).cached(whole.clone()))
+                    .child(AnyView::from(self.panel.clone()).cached(whole))
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view({
+            let renders = renders.clone();
+            move |_, cx| Root {
+                panel: cx.new(|_| Panel::default()),
+                sibling: cx.new(|_| Sibling(renders)),
+            }
+        });
+        let before = renders.get();
+        assert!(hover_target(cx));
+        cx.simulate_mouse_move(point(px(300.), px(300.)), None, Modifiers::default());
+        cx.run_until_parked();
+        assert!(!tooltip_shown(cx));
+        assert_eq!(renders.get(), before);
     }
 }

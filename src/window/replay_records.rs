@@ -250,6 +250,12 @@ impl PaintIndex {
     /// Like [`PrepaintStateIndex::precedes`], leaving out the scene offset,
     /// which a replay does not carry over.
     fn precedes(&self, other: &Self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            if self.debug_bounds_index > other.debug_bounds_index {
+                return false;
+            }
+        }
         self.accessible_controls_index <= other.accessible_controls_index
             && self.mouse_listeners_index <= other.mouse_listeners_index
             && self.input_handlers_index <= other.input_handlers_index
@@ -266,6 +272,14 @@ impl PaintIndex {
         let shift = |index: usize, from: usize, to: usize| to + (index - from);
         let mut moved = self.clone();
         moved.scene_index = to.scene_index;
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            moved.debug_bounds_index = shift(
+                self.debug_bounds_index,
+                from.debug_bounds_index,
+                to.debug_bounds_index,
+            );
+        }
         moved.accessible_controls_index = shift(
             self.accessible_controls_index,
             from.accessible_controls_index,

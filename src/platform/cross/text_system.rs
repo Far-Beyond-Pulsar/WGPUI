@@ -378,30 +378,30 @@ impl CosmicTextSystemState {
         }
     }
 
-    fn raster_bounds(&mut self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+    fn glyph_cache_key(&self, params: &RenderGlyphParams) -> CacheKey {
         let loaded_font = &self.loaded_fonts[params.font_id.0];
-        let font = &loaded_font.font;
-        let weight = loaded_font.weight;
         let subpixel_shift = point(
             params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32 / params.scale_factor,
             params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32 / params.scale_factor,
         );
+        CacheKey::new(
+            loaded_font.font.id(),
+            params.glyph_id.0 as u16,
+            (params.font_size * params.scale_factor).into(),
+            (subpixel_shift.x, subpixel_shift.y.trunc()),
+            loaded_font.weight,
+            cosmic_text::CacheKeyFlags::empty(),
+        )
+        .0
+    }
+
+    fn raster_bounds(&mut self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+        let key = self.glyph_cache_key(params);
         let image = self
             .swash_cache
-            .get_image(
-                &mut self.font_system,
-                CacheKey::new(
-                    font.id(),
-                    params.glyph_id.0 as u16,
-                    (params.font_size * params.scale_factor).into(),
-                    (subpixel_shift.x, subpixel_shift.y.trunc()),
-                    weight,
-                    cosmic_text::CacheKeyFlags::empty(),
-                )
-                .0,
-            )
-            .clone()
-            .with_context(|| format!("no image for {params:?} in font {font:?}"))?;
+            .get_image(&mut self.font_system, key)
+            .as_ref()
+            .with_context(|| format!("no image for {params:?}"))?;
         Ok(Bounds {
             origin: point(image.placement.left.into(), (-image.placement.top).into()),
             size: size(image.placement.width.into(), image.placement.height.into()),
@@ -419,29 +419,18 @@ impl CosmicTextSystemState {
             anyhow::bail!("glyph bounds are empty");
         } else {
             let bitmap_size = glyph_bounds.size;
-            let loaded_font = &self.loaded_fonts[params.font_id.0];
-            let font = &loaded_font.font;
-            let weight = loaded_font.weight;
-            let subpixel_shift = point(
-                params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32 / params.scale_factor,
-                params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32 / params.scale_factor,
-            );
-            let mut image = self
+            let key = self.glyph_cache_key(params);
+            // `raster_bounds` left the bitmap in the cache. Taken out rather
+            // than copied: from here on the atlas holds it.
+            let image = self
                 .swash_cache
-                .get_image(
-                    &mut self.font_system,
-                    CacheKey::new(
-                        font.id(),
-                        params.glyph_id.0 as u16,
-                        (params.font_size * params.scale_factor).into(),
-                        (subpixel_shift.x, subpixel_shift.y.trunc()),
-                        weight,
-                        cosmic_text::CacheKeyFlags::empty(),
-                    )
-                    .0,
-                )
-                .clone()
-                .with_context(|| format!("no image for {params:?} in font {font:?}"))?;
+                .image_cache
+                .remove(&key)
+                .unwrap_or_else(|| {
+                    self.swash_cache
+                        .get_image_uncached(&mut self.font_system, key)
+                })
+                .with_context(|| format!("no image for {params:?}"))?;
 
             let data = if params.is_emoji {
                 match image.content {

@@ -12,6 +12,7 @@ mod smooth_scroll;
 mod surface;
 mod svg;
 mod text;
+mod transition;
 mod uniform_list;
 mod virtual_list;
 mod wgpu_surface;

@@ -41,7 +41,7 @@ use futures::FutureExt;
 use futures::channel::oneshot;
 use itertools::FoldWhile::{Continue, Done};
 use itertools::Itertools;
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use raw_window_handle::{HandleError, HasDisplayHandle, HasWindowHandle};
 use refineable::Refineable;
 use slotmap::SlotMap;
@@ -60,7 +60,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Weak,
-        atomic::{AtomicUsize, Ordering, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering, Ordering::SeqCst},
     },
     time::Duration,
 };
@@ -1033,7 +1033,45 @@ impl<'app> ArenaClearNeeded<'app> {
     }
 }
 
-pub(crate) type FocusMap = RwLock<SlotMap<FocusId, FocusRef>>;
+#[derive(Default)]
+pub(crate) struct FocusMap {
+    refs: RwLock<SlotMap<FocusId, FocusRef>>,
+    /// Set when the last handle to a focus is dropped, so that the app only
+    /// searches for released ones when there are some.
+    any_released: AtomicBool,
+}
+
+impl FocusMap {
+    fn read(&self) -> RwLockReadGuard<'_, SlotMap<FocusId, FocusRef>> {
+        self.refs.read()
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, SlotMap<FocusId, FocusRef>> {
+        self.refs.write()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.read().len()
+    }
+
+    /// Remove every focus whose last handle was dropped.
+    pub(crate) fn take_released(&self) -> Vec<FocusId> {
+        if !self.any_released.swap(false, SeqCst) {
+            return Vec::new();
+        }
+        let mut released = Vec::new();
+        self.write().retain(|id, focus| {
+            let is_released = focus.ref_count.load(SeqCst) == 0;
+            if is_released {
+                released.push(id);
+            }
+            !is_released
+        });
+        released
+    }
+}
+
 pub(crate) struct FocusRef {
     pub(crate) ref_count: AtomicUsize,
     pub(crate) tab_index: isize,
@@ -1199,12 +1237,11 @@ impl Eq for FocusHandle {}
 
 impl Drop for FocusHandle {
     fn drop(&mut self) {
-        self.handles
-            .read()
-            .get(self.id)
-            .unwrap()
-            .ref_count
-            .fetch_sub(1, SeqCst);
+        let handles = self.handles.read();
+        let focus = handles.get(self.id).unwrap();
+        if focus.ref_count.fetch_sub(1, SeqCst) == 1 {
+            self.handles.any_released.store(true, SeqCst);
+        }
     }
 }
 
@@ -1267,6 +1304,53 @@ pub struct DismissEvent;
 
 type FrameCallback = Box<dyn FnOnce(&mut Window, &mut App)>;
 
+/// The shortest time between two rounds of a window's change watches
+/// ([`Window::watch_for_changes`]).
+const WATCH_INTERVAL: Duration = Duration::from_millis(4);
+/// The time between two rounds while the UI thread has nothing to do: how late
+/// a change made on another thread, which wakes nothing here, can be seen.
+const QUIET_WATCH_INTERVAL: Duration = Duration::from_millis(100);
+
+/// A window's change watches and when they are due.
+#[derive(Clone)]
+struct ChangeWatches {
+    callbacks: SubscriberSet<(), AnyObserver>,
+    last_round: Rc<Cell<Option<Instant>>>,
+    /// The UI thread ran something since the last round.
+    ran_since: Rc<Cell<bool>>,
+}
+
+impl ChangeWatches {
+    fn new() -> Self {
+        Self {
+            callbacks: SubscriberSet::new(),
+            last_round: Default::default(),
+            ran_since: Default::default(),
+        }
+    }
+
+    /// How long until the next round, given that the UI thread `ran` something
+    /// since the last call.
+    fn due_in(&self, ran: bool, now: Instant) -> Duration {
+        self.ran_since.set(self.ran_since.get() || ran);
+        let interval = if self.ran_since.get() {
+            WATCH_INTERVAL
+        } else {
+            QUIET_WATCH_INTERVAL
+        };
+        match self.last_round.get() {
+            Some(last) => (last + interval).saturating_duration_since(now),
+            None => Duration::ZERO,
+        }
+    }
+
+    fn run(&self, now: Instant, window: &mut Window, cx: &mut App) {
+        self.last_round.set(Some(now));
+        self.ran_since.set(false);
+        self.callbacks.retain(&(), |callback| callback(window, cx));
+    }
+}
+
 pub(crate) type AnyMouseListener =
     Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static>;
 
@@ -1274,16 +1358,32 @@ pub(crate) type AnyMouseListener =
 /// The type name string is the same across compilation units, so the hash is consistent
 /// between the main binary and plugin DLLs.
 pub(crate) fn type_name_hash<T: 'static>() -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = collections::FxHasher::default();
     std::any::type_name::<T>().hash(&mut hasher);
     hasher.finish()
 }
 
+/// Whether `GPUI_DEBUG_MOUSE` asks for mouse events to be printed.
+pub(crate) fn debug_mouse() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("GPUI_DEBUG_MOUSE").is_some());
+    *ENABLED
+}
+
 /// Cross-DLL discriminator for actions, computed from the action name (e.g. "editor::SaveCurrentFile").
 /// Action names are defined in source and are consistent across compilation units.
+///
+/// A listener casts the action it is given, so the type's layout is part of
+/// this: of two different types with one name, only one that cannot be read out
+/// of bounds can match.
 pub(crate) fn action_name_hash<T: crate::Action>() -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    T::name_for_type().hash(&mut hasher);
+    action_discriminator(T::name_for_type(), std::alloc::Layout::new::<T>())
+}
+
+fn action_discriminator(name: &str, layout: std::alloc::Layout) -> u64 {
+    let mut hasher = collections::FxHasher::default();
+    name.hash(&mut hasher);
+    layout.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1298,9 +1398,7 @@ pub(crate) fn action_name_hash<T: crate::Action>() -> u64 {
 /// plugin's own keybindings fire. `Action::name()` is a plain per-instance trait method with no
 /// registry dependency, so hashing it directly works for host and plugin actions alike.
 fn action_instance_discriminator(action: &dyn Action) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    action.name().hash(&mut hasher);
-    hasher.finish()
+    action_discriminator(action.name(), std::alloc::Layout::for_value(action))
 }
 
 /// A mouse listener entry with a type discriminator for cross-DLL event dispatch.
@@ -1572,7 +1670,10 @@ pub(crate) struct Frame {
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
+    /// Selector and bounds of every tagged element in this frame, in paint
+    /// order. A replayed range copies its entries, so an element that left the
+    /// tree has none.
+    pub(crate) debug_bounds: Vec<(String, Bounds<Pixels>)>,
     // Broadened beyond the plain inspector/debug_assertions gate below: this
     // field backs `Window::build_inspector_element_id`, which flamegraph-only
     // (release) builds also need, to attribute CPU spans in `element.rs`'s
@@ -1615,9 +1716,21 @@ pub(crate) struct PaintIndex {
     tab_handle_index: usize,
     replay_records_index: usize,
     line_layout_index: LineLayoutIndex,
+    #[cfg(any(test, feature = "test-support"))]
+    debug_bounds_index: usize,
 }
 
 impl Frame {
+    /// Where the element tagged `selector` was last painted in this frame.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn debug_bounds_of(&self, selector: &str) -> Option<Bounds<Pixels>> {
+        self.debug_bounds
+            .iter()
+            .rev()
+            .find(|(name, _)| name == selector)
+            .map(|(_, bounds)| *bounds)
+    }
+
     pub(crate) fn new(dispatch_tree: DispatchTree) -> Self {
         Frame {
             accessible_controls: Vec::new(),
@@ -1638,7 +1751,7 @@ impl Frame {
             cursor_styles: Vec::new(),
 
             #[cfg(any(test, feature = "test-support"))]
-            debug_bounds: FxHashMap::default(),
+            debug_bounds: Vec::new(),
 
             #[cfg(any(feature = "inspector", debug_assertions, feature = "flamegraph"))]
             next_inspector_instance_ids: FxHashMap::default(),
@@ -1678,6 +1791,9 @@ impl Frame {
         self.tab_stops.clear();
         self.replay_records.clear();
         self.focus = None;
+
+        #[cfg(any(test, feature = "test-support"))]
+        self.debug_bounds.clear();
 
         #[cfg(any(feature = "inspector", debug_assertions, feature = "flamegraph"))]
         self.next_inspector_instance_ids.clear();
@@ -1867,17 +1983,6 @@ pub struct Window {
     /// key) derived from it, for no benefit to systems that don't need instance
     /// identity.
     pub(crate) instance_id_stack: SmallVec<[ElementId; 32]>,
-    /// The `request_layout`-time counterpart of `hitbox_layer_stack` (#93):
-    /// which `.layer()` ancestor, if any, is currently being visited while
-    /// `instance_id_stack` reflects the element whose taffy node is about to
-    /// be requested. Pushed by a `.layer()` div's own `request_layout`,
-    /// mirroring exactly how `with_layer_hitbox_scope` pushes
-    /// `hitbox_layer_stack` during `prepaint`. Kept as its own stack rather
-    /// than reusing `hitbox_layer_stack` because the two are live during
-    /// different, non-overlapping draw phases (`request_layout` completes,
-    /// for the whole tree, before any element's `prepaint` begins) and
-    /// conflating them would make either one's invariants harder to state.
-    pub(crate) layout_layer_stack: Vec<LayerKey>,
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
@@ -1918,7 +2023,8 @@ pub struct Window {
     next_hitbox_id: HitboxId,
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
-    next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+    pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+    change_watches: ChangeWatches,
     pub(crate) dirty_views: FxHashSet<EntityId>,
     /// The entities notified since the last frame, as reported, before the
     /// dispatch-tree ancestor walk turns them into `dirty_views`.
@@ -1964,7 +2070,6 @@ pub struct Window {
     active: Rc<Cell<bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
-    pub(crate) last_input_timestamp: Rc<Cell<Instant>>,
     /// Follows trackpad gestures for momentum scrolling (#42).
     scroll_gesture: ScrollGesture,
     scroll_momentum: crate::scroll_momentum::ScrollMomentum,
@@ -2001,9 +2106,8 @@ pub struct Window {
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
     /// The flamegraph frame index opened by the most recent `draw()` call, if
-    /// a capture is active. Read (and cleared) by `present`/
-    /// `present_framebuffer_only`, both of which are `&self` methods, hence
-    /// the `Cell` rather than a plain field.
+    /// a capture is active. Read (and cleared) by `present`,
+    /// a `&self` method, hence the `Cell` rather than a plain field.
     #[cfg(feature = "flamegraph")]
     flamegraph_open_frame: Cell<Option<u64>>,
 }
@@ -2164,7 +2268,8 @@ impl Window {
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
-        let last_input_timestamp = Rc::new(Cell::new(Instant::now()));
+        let change_watches = ChangeWatches::new();
+        let resizing_window = Rc::new(Cell::new(false));
 
         platform_window
             .request_decorations(window_decorations.unwrap_or(WindowDecorations::Server));
@@ -2189,10 +2294,9 @@ impl Window {
         platform_window.on_request_frame(Box::new({
             let mut cx = cx.to_async();
             let invalidator = invalidator.clone();
-            let active = active.clone();
             let needs_present = needs_present.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
-            let last_input_timestamp = last_input_timestamp.clone();
+            let change_watches = change_watches.clone();
             move |request_frame_options| {
                 wgpui_scope!("wgpui: on_request_frame");
                 let next_frame_callbacks = next_frame_callbacks.take();
@@ -2216,6 +2320,14 @@ impl Window {
                         })
                         .log_err();
                 }
+                if !change_watches.callbacks.is_empty() {
+                    wgpui_scope!("wgpui: change watches");
+                    handle
+                        .update(&mut cx, |_, window, cx| {
+                            change_watches.run(Instant::now(), window, cx)
+                        })
+                        .log_err();
+                }
 
                 // Content the renderer skipped last frame is waiting on a
                 // re-record, and the renderer scheduled this frame to deliver
@@ -2227,17 +2339,6 @@ impl Window {
                     })
                     .log_err();
 
-                // Keep presenting the current scene for 1 extra second since the
-                // last input to prevent the display from underclocking the refresh rate.
-                // `draw` sets this and only `present` clears it, so `true` here
-                // means a scene was built (e.g. by the forced draw in
-                // `dispatch_key_event`) that has not been rendered yet.
-                let scene_unpresented = needs_present.get();
-                let needs_present = request_frame_options.require_presentation
-                    || needs_present.get()
-                    || (active.get()
-                        && last_input_timestamp.get().elapsed() < Duration::from_secs(1));
-
                 if (invalidator.is_dirty() || request_frame_options.force_render)
                     && !request_frame_options.frame_credit
                 {
@@ -2246,8 +2347,6 @@ impl Window {
                     // stays dirty and the compositor wakes it on taking it.
                     crate::render_stats::count("window: draw deferred (compositor has the last frame)");
                 } else if invalidator.is_dirty() || request_frame_options.force_render {
-                    #[cfg(feature = "flamegraph")]
-                    crate::record_frame_pacing(true);
                     crate::ui_frame_signal::mark_ui_frame_begin();
                     crate::render_stats::count("window: full draw");
                     if request_frame_options.force_render {
@@ -2263,8 +2362,12 @@ impl Window {
                                 if !request_frame_options.force_render
                                     && window.present_previous_scene_if_display_only(cx)
                                 {
+                                    #[cfg(feature = "flamegraph")]
+                                    crate::record_frame_pacing(false);
                                     return;
                                 }
+                                #[cfg(feature = "flamegraph")]
+                                crate::record_frame_pacing(true);
                                 if request_frame_options.force_render {
                                     // Bypass cached view reuse so we don't replay stale
                                     // atlas tile references after a GPU device recovery.
@@ -2279,27 +2382,18 @@ impl Window {
                             })
                             .log_err();
                     })
-                } else if needs_present {
+                } else if needs_present.get() {
+                    // A scene was drawn (e.g. by the forced draw in
+                    // `dispatch_key_event`) and never presented, and drawing it
+                    // cleared the dirty flag. Left alone, it and any external
+                    // surface it promotes would wait for the next invalidation,
+                    // which stalled the Helio viewport's render thread.
                     #[cfg(feature = "flamegraph")]
                     crate::record_frame_pacing(false);
                     crate::render_stats::count("window: present only (no draw)");
-                    // Fast path: framebuffer already updated by surface blit, just present it
                     wgpui_scope!("wgpui: present-only frame (no draw)");
                     handle
-                        .update(&mut cx, |_, window, _| {
-                            if scene_unpresented {
-                                // The framebuffer is stale: a scene was drawn but
-                                // never presented, and that clears the dirty flag
-                                // this branch is chosen by. Blitting the old
-                                // framebuffer would drop the new scene and leave
-                                // any external surface (the Helio viewport) unpromoted
-                                // until something else dirtied the window, which
-                                // stalled the render thread on its consumer timeout.
-                                window.present();
-                            } else {
-                                window.present_framebuffer_only();
-                            }
-                        })
+                        .update(&mut cx, |_, window, _| window.present())
                         .log_err();
                 } else {
                     // A redraw request that found nothing dirty and needed no
@@ -2321,6 +2415,38 @@ impl Window {
                 // "full draw" / "present only" counters above are meaningful
                 // relative to it.
                 crate::render_stats::tick_frame();
+            }
+        }));
+        platform_window.on_frame_wanted(Box::new({
+            let invalidator = invalidator.clone();
+            let needs_present = needs_present.clone();
+            let next_frame_callbacks = next_frame_callbacks.clone();
+            let resizing_window = resizing_window.clone();
+            move || {
+                invalidator.is_dirty()
+                    || needs_present.get()
+                    || !next_frame_callbacks.borrow().is_empty()
+                    // `complete_frame` is what notices that a resize ended.
+                    || resizing_window.get()
+            }
+        }));
+        platform_window.on_watch_for_changes(Box::new({
+            let mut cx = cx.to_async();
+            let change_watches = change_watches.clone();
+            move |ran| {
+                if change_watches.callbacks.is_empty() {
+                    return None;
+                }
+                let now = Instant::now();
+                let wait = change_watches.due_in(ran, now);
+                if !wait.is_zero() {
+                    return Some(wait);
+                }
+                wgpui_scope!("wgpui: change watches");
+                handle
+                    .update(&mut cx, |_, window, cx| change_watches.run(now, window, cx))
+                    .log_err();
+                Some(QUIET_WATCH_INTERVAL)
             }
         }));
         platform_window.on_resize(Box::new({
@@ -2507,7 +2633,6 @@ impl Window {
             pending_layer_origins: Vec::new(),
             hover_moved_under_pointer: false,
             instance_id_stack: SmallVec::default(),
-            layout_layer_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             requested_autoscroll: None,
@@ -2527,6 +2652,7 @@ impl Window {
             next_slab_token: 0,
             next_layer_id: 0,
             next_frame_callbacks,
+            change_watches,
             next_hitbox_id: HitboxId(0),
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
@@ -2555,12 +2681,11 @@ impl Window {
             hovered,
             needs_present,
             presented: PresentedFrames::default(),
-            last_input_timestamp,
             scroll_gesture: ScrollGesture::default(),
             scroll_momentum: Default::default(),
             scroll_fling: None,
             dispatching_scroll_step: false,
-            resizing_window: Rc::new(Cell::new(false)),
+            resizing_window,
             last_input_modality: InputModality::Mouse,
             window_invalidation: Invalidation::empty(),
             nested_view_cache_suppressed: false,
@@ -3258,6 +3383,30 @@ impl Window {
         RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
     }
 
+    /// Calls `callback` when something it reads may have changed, until it
+    /// returns `false` or the subscription is dropped: before every frame,
+    /// after the UI thread handled an event or ran a task, and ten times a
+    /// second otherwise.
+    ///
+    /// For a view that shows state GPUI cannot see change (behind a lock, on
+    /// another thread): compare it with what was drawn and `cx.notify()` on a
+    /// difference. Unlike [`Self::on_next_frame`], this asks for no frame, so
+    /// the window still sleeps while nothing changes. A callback that needs
+    /// the next frame whatever happens can ask for it with `on_next_frame`.
+    ///
+    /// Keep `callback` cheap. It does not run while the window has no area.
+    pub fn watch_for_changes(
+        &self,
+        callback: impl FnMut(&mut Window, &mut App) -> bool + 'static,
+    ) -> Subscription {
+        let (subscription, activate) = self
+            .change_watches
+            .callbacks
+            .insert((), Box::new(callback));
+        activate();
+        subscription
+    }
+
     /// Asynchronously capture the last presented bounds of an element.
     ///
     /// Call this before changing the element's visibility or active tab. The
@@ -3778,18 +3927,7 @@ impl Window {
             self.platform_window.set_input_handler(input_handler);
         }
 
-        // #93: with persistent layout enabled, `end_frame` sweeps only the
-        // nodes this draw didn't touch — every element still visits
-        // `request_layout` unconditionally (see `instance.rs`'s module doc),
-        // so a node untouched this frame is unambiguously gone, not merely
-        // not-yet-reached. `WGPUI_PERSISTENT_LAYOUT=0` falls back to the
-        // pre-#93 `clear()`, wiping and recreating the whole tree every frame.
-        let layout_engine = self.layout_engine.as_mut().unwrap();
-        if crate::taffy::persistent_layout_enabled() {
-            layout_engine.end_frame();
-        } else {
-            layout_engine.clear();
-        }
+        self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
         self.next_frame.finish(&mut self.rendered_frame);
 
@@ -3817,14 +3955,6 @@ impl Window {
         self.publish_accessibility();
         self.next_frame.clear();
         self.move_pointer_if_hover_moved(cx);
-        // Debug bounds are recorded when an element paints, and a cached view
-        // that replays paints nothing. Carry the last bounds of every selector
-        // forward, so a test reads them whichever frame drew them last: a
-        // replayed view's bounds are the ones it last painted.
-        #[cfg(any(test, feature = "test-support"))]
-        self.next_frame
-            .debug_bounds
-            .clone_from(&self.rendered_frame.debug_bounds);
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
 
@@ -4081,7 +4211,7 @@ impl Window {
         });
     }
 
-    fn present(&self) {
+    pub(crate) fn present(&self) {
         wgpui_scope!("wgpui: present");
         #[cfg(feature = "flamegraph")]
         let _present_span = crate::enter_span(
@@ -4117,23 +4247,6 @@ impl Window {
         )
     }
 
-    /// The keep-alive present after input when nothing was drawn: a no-op
-    /// for the cross platform (deleted in step 6 of the compositor plan).
-    fn present_framebuffer_only(&self) {
-        wgpui_scope!("wgpui: present_framebuffer_only");
-        #[cfg(feature = "flamegraph")]
-        let _present_span = crate::enter_span(
-            crate::SpanName::Static("Window::present_framebuffer_only"),
-            crate::SpanCategory::WindowFrame,
-            None,
-        );
-
-        self.platform_window.present_framebuffer_only();
-        self.needs_present.set(false);
-        self.presented.tick();
-        profiling::finish_frame!();
-    }
-
     /// The handle this window counts its presented frames in. Take it once;
     /// reading it needs no window (an overlay's timer, another thread).
     pub fn presented_frames(&self) -> PresentedFrames {
@@ -4151,7 +4264,6 @@ impl Window {
         self.invalidator.set_phase(DrawPhase::Prepaint);
         self.tooltip_bounds.take();
 
-        let viewport_width = self.viewport_size.width;
         #[cfg(any(feature = "inspector", debug_assertions))]
         let inspector_width = {
             if let Some(inspector) = &self.inspector {
@@ -4614,6 +4726,18 @@ impl Window {
             ),
         ];
 
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let (start, end) = (paint.start.debug_bounds_index, paint.end.debug_bounds_index);
+            let len = frame.debug_bounds.len();
+            if start > end {
+                return Some(("paint debug_bounds", start, end));
+            }
+            if end > len {
+                return Some(("paint debug_bounds", end, len));
+            }
+        }
+
         for (name, start, end, len) in checks {
             // `start > end` panics just as hard as `end > len`, and both mean
             // the same thing: this range no longer describes the array.
@@ -4761,6 +4885,8 @@ impl Window {
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             replay_records_index: self.next_frame.replay_records.paint_len(),
             line_layout_index: self.text_system.layout_index(),
+            #[cfg(any(test, feature = "test-support"))]
+            debug_bounds_index: self.next_frame.debug_bounds.len(),
         }
     }
 
@@ -4797,6 +4923,13 @@ impl Window {
             &self.rendered_frame.replay_records,
             range,
             &target,
+        );
+        // Elements in a replayed range paint nothing, so their debug bounds
+        // travel with the rest of what they registered.
+        #[cfg(any(test, feature = "test-support"))]
+        self.next_frame.debug_bounds.extend_from_slice(
+            &self.rendered_frame.debug_bounds
+                [range.start.debug_bounds_index..range.end.debug_bounds_index],
         );
         self.next_frame.cursor_styles.extend(
             self.rendered_frame.cursor_styles
@@ -5761,16 +5894,22 @@ impl Window {
         }
     }
 
-    pub(crate) fn is_bounds_occluded(&self, bounds: Bounds<Pixels>) -> bool {
-        if !crate::occlusion::enabled() {
-            return false;
-        }
-        let occluders = self
-            .layers
-            .values()
-            .filter_map(|layer| layer.opaque_bounds)
-            .collect::<Vec<_>>();
-        crate::occlusion::fully_covered(bounds, &occluders)
+    /// [`Hitbox::is_hovered`] for the frame being prepainted, once everything
+    /// but the tooltip has its hitboxes. The element may have inserted `hitbox`
+    /// in an earlier frame and have another one now, so it is found by where
+    /// it is rather than by its id.
+    pub(crate) fn is_hovered_in_next_frame(&self, hitbox: &Hitbox) -> bool {
+        let hit_test = self.next_frame.hit_test_with_pending(
+            self.mouse_position,
+            &self.layers,
+            &self.pending_layer_origins,
+        );
+        let hovered = &hit_test.ids[..hit_test.hover_hitbox_count];
+        self.next_frame.hitboxes.iter().any(|candidate| {
+            candidate.layer == hitbox.layer
+                && candidate.local_bounds == hitbox.local_bounds
+                && hovered.contains(&candidate.id)
+        })
     }
 
     /// Stamp a culled layer and everything nested in it as visited. A culled
@@ -6816,11 +6955,6 @@ impl Window {
             };
             let content_mask = self.content_mask().scale(scale_factor);
 
-            // Debug: Print glyph info
-            use std::sync::atomic::{AtomicU32, Ordering};
-            static GLYPH_COUNT: AtomicU32 = AtomicU32::new(0);
-            let count = GLYPH_COUNT.fetch_add(1, Ordering::Relaxed);
-
             self.next_frame.scene.insert_primitive(MonochromeSprite {
                 order: 0,
                 pad: 0,
@@ -7182,114 +7316,6 @@ impl Window {
             .request_measured_layout(style, rem_size, scale_factor, measure)
     }
 
-    /// The retained `LayoutId` this frame may reuse instead of creating a
-    /// fresh node, if `diff_key` proves it safe (#93).
-    ///
-    /// Reads `instance_id_stack`/`layout_layer_stack` exactly as they stand
-    /// at the call site — correct only because the caller (an element's own
-    /// `request_layout`) is invoked with its own segment already pushed by
-    /// its parent's child loop, mirroring the identical convention
-    /// `prepaint_reconciled_child` already relies on one phase later. Returns
-    /// `None` — meaning "create fresh, exactly as before this phase" — for
-    /// every case that isn't a proven-safe reuse: no layer, instances or
-    /// persistent layout disabled, first sight of this `InstanceKey`, or a
-    /// `diff_key` comparison whose axes include `LAYOUT`.
-    fn reusable_layout(&self, diff_key: Option<&dyn ReconcileKey>) -> Option<LayoutId> {
-        if !crate::taffy::persistent_layout_enabled() || !crate::instance::instances_enabled() {
-            return None;
-        }
-        let new_key = diff_key?;
-        let layer_key = self.current_layout_layer()?;
-        let key = self.current_instance_key();
-        let retained = self.layers.get(&layer_key)?.instances.get(&key)?;
-        if new_key.compare(retained.diff_key.as_ref()).contains(Invalidation::LAYOUT) {
-            return None;
-        }
-        Some(retained.layout)
-    }
-
-    /// [`Self::request_layout`], but reusing the retained node for the
-    /// current `InstanceKey` instead of creating a fresh one when `diff_key`
-    /// proves its `LAYOUT` axis is clean (#93) — the Taffy-level counterpart
-    /// to reconciliation's `prepaint`/`paint` skip.
-    ///
-    /// `diff_key` is computed by the caller (an element's own `request_layout`)
-    /// via its own `Element::diff_key`, once for this purpose and again,
-    /// independently, wherever the element's parent makes its own
-    /// `prepaint`-time reconciliation decision — recomputing rather than
-    /// threading a shared value between the two, since both are meant to be
-    /// cheap (see `instance.rs`'s module doc) and threading it would couple
-    /// two decisions that resolve at genuinely different times against
-    /// genuinely different criteria (this one only needs the `LAYOUT` bit;
-    /// the other also needs bounds, content mask and entity dependencies that
-    /// are not yet known this early).
-    #[must_use]
-    pub fn request_layout_or_reuse(
-        &mut self,
-        diff_key: Option<&dyn ReconcileKey>,
-        style: Style,
-        children: impl IntoIterator<Item = LayoutId>,
-        cx: &mut App,
-    ) -> LayoutId {
-        if let Some(id) = self.reusable_layout(diff_key)
-            && self.layout_engine.as_mut().unwrap().reuse(id)
-        {
-            crate::render_stats::count("taffy: node reused");
-            return id;
-        }
-        self.request_layout(style, children, cx)
-    }
-
-    /// [`Self::request_measured_layout`], but reusing the retained node for
-    /// the current `InstanceKey` the same way [`Self::request_layout_or_reuse`]
-    /// does (#93).
-    ///
-    /// `state` is whatever `measure` writes its result into and the element
-    /// reads back at `prepaint`. A reused node keeps the closure that writes to
-    /// the state of the element that created it, so `state` is replaced with
-    /// that one; `measure` must be built from a clone of `state`.
-    ///
-    /// Reusing a measured node without re-registering `measure` is sound
-    /// specifically *because* reuse only happens when `diff_key` proves
-    /// nothing this element's own content depends on has changed — the stale
-    /// `'static`-closure hazard the design doc's §2.5 describes is a hazard
-    /// for retaining a node *despite* a change, which this never does; the
-    /// closure captured last time it *did* change is still describing
-    /// current content.
-    pub fn request_measured_layout_or_reuse<S, F>(
-        &mut self,
-        diff_key: Option<&dyn ReconcileKey>,
-        style: Style,
-        state: &mut S,
-        measure: F,
-    ) -> LayoutId
-    where
-        S: Clone + 'static,
-        F: Fn(Size<Option<Pixels>>, Size<AvailableSpace>, &mut Window, &mut App) -> Size<Pixels>
-            + 'static,
-    {
-        if let Some(id) = self.reusable_layout(diff_key)
-            && let Some(retained) = self
-                .layout_engine
-                .as_ref()
-                .unwrap()
-                .measured_state(id)
-                .and_then(|retained| retained.downcast_ref::<S>())
-                .cloned()
-            && self.layout_engine.as_mut().unwrap().reuse(id)
-        {
-            crate::render_stats::count("taffy: node reused");
-            *state = retained;
-            return id;
-        }
-        let id = self.request_measured_layout(style, measure);
-        self.layout_engine
-            .as_mut()
-            .unwrap()
-            .set_measured_state(id, Box::new(state.clone()));
-        id
-    }
-
     /// Compute the layout for the given id within the given available space.
     /// This method is called for its side effect, typically by the framework prior to painting.
     /// After calling it, you can request the bounds of the given layout node id or any descendant.
@@ -7567,23 +7593,6 @@ impl Window {
     // doc comment for why re-deriving it independently at paint time would be
     // wrong. It travels from prepaint to paint inside `ChildReconciliation`
     // instead.
-
-    /// Run `f` with `key` pushed onto `layout_layer_stack` (#93). Mirrors
-    /// `with_layer_hitbox_scope`, one phase earlier — see
-    /// `Window::layout_layer_stack`'s doc comment for why they're separate
-    /// stacks rather than one.
-    pub(crate) fn with_layout_layer<R>(&mut self, key: LayerKey, f: impl FnOnce(&mut Self) -> R) -> R {
-        self.layout_layer_stack.push(key);
-        let result = f(self);
-        self.layout_layer_stack.pop();
-        result
-    }
-
-    /// The layer a `.layer()` div's *children* are currently requesting
-    /// layout inside, if any (#93). See `Window::layout_layer_stack`.
-    pub(crate) fn current_layout_layer(&self) -> Option<LayerKey> {
-        self.layout_layer_stack.last().copied()
-    }
 
     /// Run `f` with `id` pushed onto `instance_id_stack`, so that any
     /// `InstanceKey` computed inside `f` — including one for a
@@ -8079,7 +8088,6 @@ impl Window {
         wgpui_scope!("wgpui: dispatch_event");
         #[cfg(feature = "flamegraph")]
         crate::record_input_event_dispatched();
-        self.last_input_timestamp.set(Instant::now());
 
         // Track whether this input was keyboard-based for focus-visible styling
         self.last_input_modality = match &event {
@@ -8108,7 +8116,7 @@ impl Window {
                 // A press stops a coasting scroll, as it does on a phone.
                 self.scroll_fling = None;
                 self.scroll_gesture = ScrollGesture::default();
-                if std::env::var_os("GPUI_DEBUG_MOUSE").is_some() {
+                if debug_mouse() {
                     eprintln!(
                         "[WGPUI] dispatch MouseDown @ {:?} click_count={} first_mouse={} active={}",
                         mouse_down.position,
@@ -8124,7 +8132,7 @@ impl Window {
                 PlatformInput::MouseDown(mouse_down)
             }
             PlatformInput::MouseUp(mouse_up) => {
-                if std::env::var_os("GPUI_DEBUG_MOUSE").is_some() {
+                if debug_mouse() {
                     eprintln!(
                         "[WGPUI] dispatch MouseUp @ {:?} click_count={} active={}",
                         mouse_up.position,
@@ -8271,7 +8279,7 @@ impl Window {
             self.rendered_frame
                 .hit_test(self.mouse_position(), &self.layers)
         };
-        if std::env::var_os("GPUI_DEBUG_MOUSE").is_some() {
+        if debug_mouse() {
             eprintln!(
                 "[WGPUI] dispatch_mouse_event pos={:?} hit_ids={:?} listeners={} active={} hover={}",
                 self.mouse_position(),
@@ -10804,6 +10812,48 @@ mod test {
         }
     }
 
+    struct SelectorParent {
+        leaf: Option<crate::Entity<SelectorLeaf>>,
+    }
+
+    impl crate::Render for SelectorParent {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> impl crate::IntoElement {
+            crate::div().size_full().children(self.leaf.clone())
+        }
+    }
+
+    /// An element that left the tree has no debug bounds, on the next frame and
+    /// on every one after it, so a test can tell that something closed.
+    #[gpui::test]
+    fn a_removed_element_has_no_debug_bounds(cx: &mut TestAppContext) {
+        let leaf = cx.update(|cx| cx.new(|_| SelectorLeaf));
+        let window = cx.open_window(size(px(800.), px(600.)), move |_, _| SelectorParent {
+            leaf: Some(leaf),
+        });
+        cx.run_until_parked();
+        let cx = &mut crate::VisualTestContext::from_window(window.into(), cx);
+        assert!(cx.debug_bounds("cached-leaf").is_some());
+
+        window
+            .update(cx, |parent, _, cx| {
+                parent.leaf = None;
+                cx.notify();
+            })
+            .unwrap();
+        for round in 1..=3 {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear());
+            assert!(
+                cx.debug_bounds("cached-leaf").is_none(),
+                "round {round}: the removed leaf still has bounds"
+            );
+        }
+    }
+
     /// A deferred draw that opens another while it prepaints, like a
     /// right-click menu inside a popover.
     struct NestedDeferredLeaf {
@@ -11662,6 +11712,202 @@ mod test {
                 0,
                 "every frame request should have been consumed by a prepaint"
             );
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum AnimationCase {
+        Visible,
+        DisplayNone,
+        Invisible,
+        OffScreen,
+        /// Starts outside the window and is moved by its own animator.
+        MovingOffScreen,
+        Finished,
+    }
+
+    struct Animated {
+        case: AnimationCase,
+        cycle: std::time::Duration,
+        renders: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl crate::Render for Animated {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> impl crate::IntoElement {
+            use crate::AnimationExt as _;
+            self.renders.set(self.renders.get() + 1);
+
+            let case = self.case;
+            let mut animation = crate::Animation::new(self.cycle);
+            if case != AnimationCase::Finished {
+                animation = animation.repeat();
+            }
+            let top = match case {
+                AnimationCase::OffScreen | AnimationCase::MovingOffScreen => px(2000.),
+                _ => px(10.),
+            };
+            let mut holder = crate::div().absolute().top(top).left(px(10.));
+            if case == AnimationCase::DisplayNone {
+                holder = holder.hidden();
+            }
+            if case == AnimationCase::Invisible {
+                holder = holder.invisible();
+            }
+            crate::div()
+                .size_full()
+                .overflow_hidden()
+                .child(holder.child(crate::div().size(px(20.)).with_animation(
+                    "animated",
+                    animation,
+                    move |this, delta| {
+                        if case == AnimationCase::MovingOffScreen {
+                            this.ml(px(delta * 100.))
+                        } else {
+                            this.opacity(delta)
+                        }
+                    },
+                )))
+        }
+    }
+
+    /// Open a window with one animation. Returns it with its view's render count.
+    fn animated_window(
+        cx: &mut TestAppContext,
+        case: AnimationCase,
+        cycle: std::time::Duration,
+    ) -> (crate::AnyWindowHandle, std::rc::Rc<std::cell::Cell<usize>>) {
+        let renders = std::rc::Rc::new(std::cell::Cell::new(0));
+        let window = cx.open_window(size(px(800.), px(600.)), {
+            let renders = renders.clone();
+            move |_, _| Animated {
+                case,
+                cycle,
+                renders,
+            }
+        });
+        cx.run_until_parked();
+        (window.into(), renders)
+    }
+
+    /// Draws caused by five pumped animation frames.
+    fn animation_draws(
+        cx: &mut TestAppContext,
+        window: crate::AnyWindowHandle,
+        renders: &std::cell::Cell<usize>,
+    ) -> usize {
+        let before = renders.get();
+        for _ in 0..5 {
+            pump_next_frame_callbacks(cx, window);
+        }
+        renders.get() - before
+    }
+
+    #[gpui::test]
+    fn a_visible_animation_draws_every_frame(cx: &mut TestAppContext) {
+        let cycle = std::time::Duration::from_secs(60);
+        let (window, renders) = animated_window(cx, AnimationCase::Visible, cycle);
+        assert_eq!(animation_draws(cx, window, &renders), 5);
+    }
+
+    #[gpui::test]
+    fn a_hidden_animation_requests_no_frame(cx: &mut TestAppContext) {
+        let cycle = std::time::Duration::from_secs(60);
+        for case in [AnimationCase::DisplayNone, AnimationCase::Invisible] {
+            let (window, renders) = animated_window(cx, case, cycle);
+            assert_eq!(animation_draws(cx, window, &renders), 0);
+        }
+    }
+
+    #[gpui::test]
+    fn a_finished_animation_requests_no_frame(cx: &mut TestAppContext) {
+        let cycle = std::time::Duration::from_millis(20);
+        let (window, renders) = animated_window(cx, AnimationCase::Finished, cycle);
+        std::thread::sleep(cycle * 2);
+        // The frame already asked for draws the final value.
+        pump_next_frame_callbacks(cx, window);
+        assert_eq!(animation_draws(cx, window, &renders), 0);
+    }
+
+    #[gpui::test]
+    fn a_repeating_animation_off_screen_stops_after_a_still_cycle(cx: &mut TestAppContext) {
+        let cycle = std::time::Duration::from_millis(200);
+        let (window, renders) = animated_window(cx, AnimationCase::OffScreen, cycle);
+        std::thread::sleep(cycle * 2);
+        pump_next_frame_callbacks(cx, window);
+        assert_eq!(animation_draws(cx, window, &renders), 0);
+    }
+
+    #[gpui::test]
+    fn an_off_screen_animation_that_moves_keeps_running(cx: &mut TestAppContext) {
+        let cycle = std::time::Duration::from_millis(200);
+        let (window, renders) = animated_window(cx, AnimationCase::MovingOffScreen, cycle);
+        // A quarter cycle past a whole one, so the element is somewhere else.
+        std::thread::sleep(cycle + cycle / 4);
+        assert_eq!(animation_draws(cx, window, &renders), 5);
+    }
+
+    struct GifView {
+        image: std::sync::Arc<crate::RenderImage>,
+        top: crate::Pixels,
+        renders: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl crate::Render for GifView {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> impl crate::IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            crate::div().size_full().overflow_hidden().child(
+                crate::div().absolute().top(self.top).child(
+                    crate::img(self.image.clone())
+                        .id("gif")
+                        .size(px(20.)),
+                ),
+            )
+        }
+    }
+
+    /// An animated image wakes its view when a frame is due, not every frame,
+    /// and not at all while out of view.
+    #[gpui::test]
+    fn an_animated_image_wakes_only_when_its_next_frame_is_due(cx: &mut TestAppContext) {
+        let delay = std::time::Duration::from_secs(3600);
+        let frame = || {
+            image::Frame::from_parts(
+                image::RgbaImage::new(4, 4),
+                0,
+                0,
+                image::Delay::from_saturating_duration(delay),
+            )
+        };
+        let image = std::sync::Arc::new(crate::RenderImage::new(vec![frame(), frame()]));
+
+        for (top, wakes) in [(px(10.), 1), (px(2000.), 0)] {
+            let renders = std::rc::Rc::new(std::cell::Cell::new(0));
+            let window: crate::AnyWindowHandle = cx
+                .open_window(size(px(800.), px(600.)), {
+                    let (image, renders) = (image.clone(), renders.clone());
+                    move |_, _| GifView {
+                        image,
+                        top,
+                        renders,
+                    }
+                })
+                .into();
+            cx.run_until_parked();
+
+            assert_eq!(animation_draws(cx, window, &renders), 0);
+            let before = renders.get();
+            cx.executor()
+                .advance_clock(delay + std::time::Duration::from_secs(1));
+            cx.run_until_parked();
+            assert_eq!(renders.get() - before, wakes);
         }
     }
 
@@ -13814,24 +14060,17 @@ mod test {
         window
     }
 
-    /// The layout nodes of the `ElementInstance`s retained by the layer that
-    /// holds both paragraphs.
-    fn paragraph_layouts(
+    /// How many `ElementInstance`s the layer that holds both paragraphs retains.
+    fn paragraph_instance_count(
         window: crate::WindowHandle<DuplicateSiblingView>,
         cx: &mut TestAppContext,
-    ) -> Vec<crate::LayoutId> {
+    ) -> usize {
         window
             .update(cx, |_, this, _| {
                 this.layers
                     .values()
-                    .map(|layer| {
-                        layer
-                            .instances
-                            .values()
-                            .map(|instance| instance.layout)
-                            .collect::<Vec<_>>()
-                    })
-                    .max_by_key(Vec::len)
+                    .map(|layer| layer.instances.len())
+                    .max()
                     .unwrap_or_default()
             })
             .unwrap()
@@ -13857,7 +14096,7 @@ mod test {
         }
 
         // Two paragraph children, plus every listener under them.
-        assert_eq!(paragraph_layouts(window, cx).len(), 2 + 80 + 1);
+        assert_eq!(paragraph_instance_count(window, cx), 2 + 80 + 1);
     }
 
     #[gpui::test]
@@ -13869,10 +14108,11 @@ mod test {
         for _ in 0..2 {
             window.update(cx, |_, _, cx| cx.notify()).unwrap();
             cx.run_until_parked();
-            let layouts = paragraph_layouts(window, cx);
-            assert_eq!(layouts.len(), 4, "each sibling must retain its own subtree");
-            let distinct: collections::FxHashSet<_> = layouts.iter().collect();
-            assert_eq!(distinct.len(), 4, "no Taffy node may be handed out twice");
+            assert_eq!(
+                paragraph_instance_count(window, cx),
+                4,
+                "each sibling must retain its own subtree"
+            );
         }
     }
 
@@ -13912,197 +14152,6 @@ mod test {
                 );
             })
             .unwrap();
-    }
-
-    // -------------------------------------------------------------------
-    // Persistent Taffy layout tree (#93)
-    // -------------------------------------------------------------------
-
-    fn persistent_layout_off() -> bool {
-        !crate::taffy::persistent_layout_enabled()
-    }
-
-    /// The phase's headline acceptance: a reconciled child whose description
-    /// did not change keeps the *exact same* Taffy node across frames — not
-    /// merely an equal one — proving `request_layout_or_reuse` really skipped
-    /// node creation rather than recreating an indistinguishable node.
-    #[gpui::test]
-    fn an_unchanged_reconciled_child_keeps_its_taffy_node(cx: &mut TestAppContext) {
-        if layers_off() || instances_off() || persistent_layout_off() {
-            return;
-        }
-        let window = instance_view_window(cx);
-        let layout_before = window
-            .update(cx, |_, this, _| {
-                let key = *this.layers.keys().next().unwrap();
-                this.layers[&key].instances.values().next().unwrap().layout
-            })
-            .unwrap();
-
-        window
-            .update(cx, |view, _, cx| {
-                view.unrelated += 1;
-                cx.notify();
-            })
-            .unwrap();
-        cx.run_until_parked();
-
-        let layout_after = window
-            .update(cx, |_, this, _| {
-                let key = *this.layers.keys().next().unwrap();
-                this.layers[&key].instances.values().next().unwrap().layout
-            })
-            .unwrap();
-
-        assert_eq!(
-            layout_before, layout_after,
-            "an unrelated notify must not replace a reconciled child's Taffy node"
-        );
-    }
-
-    /// `TaffyLayoutEngine::end_frame` must not leak: rendering many frames,
-    /// alternating between an unrelated notify (everything reconciles) and a
-    /// real change (the changed subtree rebuilds), must settle rather than
-    /// grow the live node count without bound.
-    #[gpui::test]
-    fn taffy_node_count_does_not_grow_unboundedly(cx: &mut TestAppContext) {
-        if layers_off() || instances_off() || persistent_layout_off() {
-            return;
-        }
-        let window = instance_view_window(cx);
-
-        let node_count = |cx: &mut TestAppContext| {
-            window
-                .update(cx, |_, this, _| {
-                    this.layout_engine.as_ref().unwrap().live_node_count()
-                })
-                .unwrap()
-        };
-
-        let after_first_frame = node_count(cx);
-
-        for round in 0..40 {
-            window
-                .update(cx, |view, _, cx| {
-                    if round % 2 == 0 {
-                        view.unrelated += 1;
-                    } else {
-                        view.visible = !view.visible;
-                    }
-                    cx.notify();
-                })
-                .unwrap();
-            cx.run_until_parked();
-        }
-
-        let after_many_rounds = node_count(cx);
-        assert_eq!(
-            after_many_rounds, after_first_frame,
-            "the live Taffy node count must return to its steady-state value, not \
-             accumulate orphaned nodes across frames"
-        );
-    }
-
-    /// A real content change still produces geometrically correct output —
-    /// reuse is never allowed to let a stale size/position through. Resizing
-    /// the reconciled child (a genuine `LAYOUT`-axis change, unlike
-    /// `InstanceView`'s opacity-only change elsewhere in this module) must be
-    /// reflected in its resolved bounds.
-    struct ResizingView {
-        width: crate::Pixels,
-    }
-
-    impl crate::Render for ResizingView {
-        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            crate::div().size_full().child(
-                crate::div()
-                    .id("panel")
-                    .layer()
-                    .absolute()
-                    .left(px(200.))
-                    .top(px(200.))
-                    .w(px(200.))
-                    .h(px(100.))
-                    .child(
-                        crate::div()
-                            .w(self.width)
-                            .h(px(20.))
-                            .bg(crate::red()),
-                    ),
-            )
-        }
-    }
-
-    #[gpui::test]
-    fn a_layout_change_still_resizes_the_reused_node(cx: &mut TestAppContext) {
-        if layers_off() || instances_off() || persistent_layout_off() {
-            return;
-        }
-        let window = cx.open_window(size(px(800.), px(600.)), move |_, _| ResizingView {
-            width: px(20.),
-        });
-        cx.run_until_parked();
-
-        let width_before = window
-            .update(cx, |_, this, _| {
-                let key = *this.layers.keys().next().unwrap();
-                let layout = this.layers[&key].instances.values().next().unwrap().layout;
-                this.layout_engine.as_mut().unwrap().layout_bounds(layout, 1.0).size.width
-            })
-            .unwrap();
-        assert_eq!(width_before, px(20.));
-
-        window
-            .update(cx, |view, _, cx| {
-                view.width = px(60.);
-                cx.notify();
-            })
-            .unwrap();
-        cx.run_until_parked();
-
-        let width_after = window
-            .update(cx, |_, this, _| {
-                let key = *this.layers.keys().next().unwrap();
-                let layout = this.layers[&key].instances.values().next().unwrap().layout;
-                this.layout_engine.as_mut().unwrap().layout_bounds(layout, 1.0).size.width
-            })
-            .unwrap();
-        assert_eq!(
-            width_after,
-            px(60.),
-            "a genuine size change must resize the node, not replay the old size"
-        );
-    }
-
-    /// `WGPUI_PERSISTENT_LAYOUT=0` must reproduce pre-#93 behaviour exactly:
-    /// `Window::draw` calls `clear()`, never `end_frame()`, so the live node
-    /// count after any draw reflects only what that single draw created —
-    /// nothing survives from the frame before.
-    #[gpui::test]
-    fn disabling_persistent_layout_clears_every_frame(cx: &mut TestAppContext) {
-        if layers_off() || !persistent_layout_off() {
-            return;
-        }
-        let window = instance_view_window(cx);
-        let count_after_first = window
-            .update(cx, |_, this, _| {
-                this.layout_engine.as_ref().unwrap().live_node_count()
-            })
-            .unwrap();
-        assert!(count_after_first > 0, "the first frame creates nodes");
-
-        clean_frame(cx, window.into());
-
-        let count_after_second = window
-            .update(cx, |_, this, _| {
-                this.layout_engine.as_ref().unwrap().live_node_count()
-            })
-            .unwrap();
-        assert_eq!(
-            count_after_first, count_after_second,
-            "clear()-then-fully-rebuild must land on the same steady-state count, \
-             never accumulating across draws"
-        );
     }
 
     /// Regression test for the bug `DivDiffKey`'s recursive children fixes: a
@@ -16987,6 +17036,8 @@ mod display_only_predicate_tests {
 
 #[cfg(test)]
 mod display_only_frame_tests {
+    use super::{ChangeWatches, Instant, QUIET_WATCH_INTERVAL, WATCH_INTERVAL};
+    use std::{cell::Cell, rc::Rc, time::Duration};
     use crate::{TestAppContext, Window, prelude::*, px, size};
 
     struct CountingView {
@@ -16997,6 +17048,131 @@ mod display_only_frame_tests {
             self.renders.set(self.renders.get() + 1);
             crate::Empty
         }
+    }
+
+    /// The event loop sleeps when a window says it wants no frame, so a window
+    /// must say so exactly when one would do nothing.
+    #[gpui::test]
+    fn a_window_wants_a_frame_only_while_something_is_pending(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(800.), px(600.)), move |_, _| CountingView {
+            renders: Default::default(),
+        });
+        let window: crate::AnyWindowHandle = window.into();
+        let test_window = cx.test_window(window);
+        // One update: ending it draws a dirty test window.
+        window
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear();
+                window.present();
+                assert!(!test_window.frame_wanted(), "drawn and presented: idle");
+
+                window.refresh();
+                assert!(test_window.frame_wanted(), "dirty");
+                window.draw(cx).clear();
+                assert!(test_window.frame_wanted(), "drawn but not presented");
+                window.present();
+                assert!(!test_window.frame_wanted());
+
+                window.refresh_buffers();
+                assert!(test_window.frame_wanted(), "an external surface advanced");
+                assert!(window.present_previous_scene_if_display_only(cx));
+                assert!(!test_window.frame_wanted());
+
+                window.on_next_frame(|_, _| {});
+                assert!(test_window.frame_wanted(), "a callback waits for a frame");
+                window.next_frame_callbacks.take();
+                assert!(!test_window.frame_wanted());
+            })
+            .unwrap();
+    }
+
+    /// A watch sees state GPUI cannot, and the window sleeps between changes.
+    #[gpui::test]
+    fn a_change_watch_draws_on_a_change_and_asks_for_no_frame(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(800.), px(600.)), move |_, _| CountingView {
+            renders: Default::default(),
+        });
+        let window: crate::AnyWindowHandle = window.into();
+        let test_window = cx.test_window(window);
+        assert_eq!(test_window.watch_for_changes(true), None, "no watch");
+
+        let hidden = Rc::new(Cell::new(0));
+        let rounds = Rc::new(Cell::new(0));
+        let subscription = window
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear();
+                window.present();
+                let (hidden, rounds, mut seen) = (hidden.clone(), rounds.clone(), 0);
+                window.watch_for_changes(move |window, _| {
+                    rounds.set(rounds.get() + 1);
+                    if std::mem::replace(&mut seen, hidden.get()) != seen {
+                        window.on_next_frame(|_, _| {});
+                    }
+                    true
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            test_window.watch_for_changes(false),
+            Some(QUIET_WATCH_INTERVAL)
+        );
+        assert_eq!(rounds.get(), 1);
+        assert!(!test_window.frame_wanted(), "nothing changed: idle");
+
+        hidden.set(1);
+        assert!(test_window.watch_for_changes(false).unwrap() > WATCH_INTERVAL);
+        assert_eq!(rounds.get(), 1, "too early for a quiet round");
+        assert!(test_window.watch_for_changes(true).unwrap() <= WATCH_INTERVAL);
+        std::thread::sleep(WATCH_INTERVAL);
+        assert_eq!(
+            test_window.watch_for_changes(false),
+            Some(QUIET_WATCH_INTERVAL),
+            "the round that came too early still runs"
+        );
+        assert_eq!(rounds.get(), 2);
+        assert!(test_window.frame_wanted(), "the change");
+
+        drop(subscription);
+        assert_eq!(test_window.watch_for_changes(true), None);
+    }
+
+    #[test]
+    fn change_watches_run_soon_after_work_and_rarely_otherwise() {
+        let watches = ChangeWatches::new();
+        let start = Instant::now();
+        assert_eq!(watches.due_in(false, start), Duration::ZERO, "never ran");
+        watches.last_round.set(Some(start));
+        assert_eq!(watches.due_in(false, start), QUIET_WATCH_INTERVAL);
+        assert_eq!(watches.due_in(true, start), WATCH_INTERVAL);
+        assert_eq!(watches.due_in(false, start), WATCH_INTERVAL, "remembered");
+        assert_eq!(watches.due_in(false, start + WATCH_INTERVAL), Duration::ZERO);
+    }
+
+    #[gpui::test]
+    fn dropping_the_last_handle_to_the_focus_blurs_the_window(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(800.), px(600.)), move |_, _| CountingView {
+            renders: Default::default(),
+        });
+        let mut focus = |handle: &crate::FocusHandle, cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, cx| handle.focus(window, cx))
+                .unwrap()
+        };
+        let handle = cx.update(|cx| cx.focus_handle());
+        focus(&handle, cx);
+        let weak = handle.downgrade();
+        let clone = handle.clone();
+        drop(handle);
+        cx.update(|_| {});
+        assert!(weak.upgrade().is_some());
+
+        drop(clone);
+        cx.update(|_| {});
+        assert!(weak.upgrade().is_none());
+        window
+            .update(cx, |_, window, cx| assert!(window.focused(cx).is_none()))
+            .unwrap();
+        assert_eq!(cx.update(|cx| cx.focus_handles.len()), 0);
     }
 
     /// `refresh_buffers` alone is answered by re-presenting the last scene: no
