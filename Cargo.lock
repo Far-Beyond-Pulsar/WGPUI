@@ -2083,6 +2083,7 @@ dependencies = [
  "ctor",
  "derive_more 2.1.1",
  "device_query",
+ "dispatch2",
  "env_logger",
  "etagere",
  "flume",

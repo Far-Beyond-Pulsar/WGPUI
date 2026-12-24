@@ -126,6 +126,43 @@ impl BlurShowcase {
     }
 }
 
+fn mixed_filter_demo() -> impl IntoElement {
+    let sample = |label: &'static str, radius: f32| {
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_xs().text_color(rgb(0x999999)).child(label))
+            .child(
+                div()
+                    .relative()
+                    .blur(px(2.0))
+                    .child(color_strip())
+                    .child(
+                        div()
+                            .absolute()
+                            .top_4()
+                            .bottom_4()
+                            .left_4()
+                            .right_4()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(0xffffff))
+                            .when(radius > 0.0, |panel| panel.backdrop_blur(px(radius))),
+                    ),
+            )
+    };
+
+    div()
+        .id("mixed-filter-demo")
+        .layer()
+        .flex()
+        .gap_4()
+        .child(sample("Outer blur(2) only", 0.0))
+        .child(sample("Outer blur(2) + inner backdrop_blur(16)", 16.0))
+}
+
 fn color_strip() -> impl IntoElement {
     div()
         .flex()
@@ -487,6 +524,7 @@ impl Render for BlurShowcase {
             .size_full()
             .relative()
             .bg(rgb(0x1e1e1e))
+            .text_color(rgb(0xffffff))
             .child(
                 div()
                     .id("blur-showcase-scroll")
@@ -498,6 +536,8 @@ impl Render for BlurShowcase {
                     .flex_col()
                     .gap_5()
             .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).child("Backdrop Blur Showcase"))
+            .child(section_heading("Backdrop blur inside a content filter"))
+            .child(mixed_filter_demo())
             .child(
                 div()
                     .text_sm()
