@@ -700,9 +700,11 @@ impl<E: Element> Drawable<E> {
                         element: element.clone(),
                         role,
                         metadata,
+                        properties: None,
                         bounds: bounds.intersect(&window.content_mask().bounds),
                         focus: None,
                         listeners: Vec::new(),
+                        action_listeners: Vec::new(),
                     });
                 }
 
