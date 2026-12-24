@@ -76,7 +76,6 @@ raw-window-handle = "0.6"
 refineable = { package = "gpui_refineable", version = "0.2.2" }
 schemars = { version = "1.0", features = ["indexmap2"] }
 seahash = "4.1"
-semver = { version = "1.0", features = ["serde"] }
 serde = { version = "1.0.221", features = ["derive", "rc"] }
 serde_json = { version = "1.0.144", features = ["preserve_order", "raw_value"] }
 slotmap = "1.0.6"
@@ -135,7 +134,10 @@ wgpu = { version = "30", default-features = false, features = [
 arboard = { version = "3.6.1", features = ["wayland-data-control"] }
 font-kit = { version = "0.14.3", optional = true }
 http_client = { package = "gpui_http_client", version = "0.2.2" }
-libc = "0.2"
+# Capped: libc 0.2.190 removed the Linux/Android `ENOATTR` that `xattr` 0.2.3
+# (via `gpui_http_client` -> `zed-async-tar`) still names. The cap applies to
+# the whole dependency graph. Remove it with that chain (WGPUI#275).
+libc = ">=0.2, <0.2.190"
 num_cpus = "1.13"
 open = "5.3.5"
 opener = { version = "0.8.4", features = ["reveal"] }
@@ -149,7 +151,6 @@ resvg = { version = "0.47.0", default-features = false, features = [
 rfd = "0.17.2"
 smol = "2.0"
 util = { package = "gpui_util", version = "0.2.2" }
-util_macros = { package = "gpui_util_macros", version = "0.2.2" }
 usvg = { version = "0.47.0", default-features = false }
 
 # Precision touchpad scrolling (DirectManipulation) and the background
@@ -174,6 +175,7 @@ accesskit_winit = { version = "0.34.3", default-features = false, features = ["r
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-video = "0.5.2"
+dispatch2 = "0.3"
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer"] }
 objc2 = "0.5"
 objc2-app-kit = { version = "0.2", features = ["NSApplication", "NSImage"] }
@@ -197,7 +199,6 @@ http_client = { package = "gpui_http_client", version = "0.2.2", features = [
     "test-support",
 ] }
 lyon = { version = "1.0", features = ["extra"] }
-pretty_assertions = { version = "1.3.0", features = ["unstable"] }
 rand = "0.10"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]

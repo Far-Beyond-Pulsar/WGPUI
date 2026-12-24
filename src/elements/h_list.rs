@@ -273,7 +273,6 @@ impl Element for HList {
             .scroll_offset
             .clone()
             .unwrap_or_else(|| Rc::new(RefCell::new(Point::default())));
-        let mut logical_scroll_offset = *shared_scroll_offset.borrow();
         let shared_scroll_to_item = self.scroll_handle.as_mut().and_then(|handle| {
             let mut handle = handle.0.borrow_mut();
             handle.last_item_size = Some(HListItemSize {

@@ -17,9 +17,6 @@ use std::{
 use crate::platform::cross::slab::SlabKind;
 use crate::scene_pack::PackedLayer;
 
-#[allow(non_camel_case_types, unused)]
-pub(crate) type PathVertex_ScaledPixels = PathVertex<ScaledPixels>;
-
 pub(crate) type DrawOrder = u32;
 
 /// One ordering scope: a `BoundsTree` starting at zero, plus where the scope
@@ -593,6 +590,13 @@ impl Scene {
             }
         };
         let order = self.note_order(order, extent);
+        if let Primitive::FilterBoundary(boundary) = &primitive
+            && !boundary.is_start
+        {
+            // Content after the group that overlaps none of it would otherwise
+            // reuse an order inside its range and be painted into it.
+            self.scopes[scope].tree.set_order_floor(order + 1);
+        }
         set_primitive_order(&mut primitive, order);
         if let Primitive::Path(path) = &mut primitive {
             path.id = PathId(self.paths.len());

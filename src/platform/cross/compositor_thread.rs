@@ -561,11 +561,9 @@ impl Worker {
             self.release(old);
         }
         renderer.set_recreates_lost_surface(false);
-        if !renderer.configure_surface() {
-            // Acquire tries again for a bounded time and gives no image until
-            // then, as inline.
-            log::warn!("UI compositor: window {key}: no swapchain yet");
-        }
+        // A failure (a busy GPU) is logged by the renderer, which tries again
+        // when it next acquires, as inline.
+        renderer.configure_surface();
         self.targets.insert(
             key,
             Target {

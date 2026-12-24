@@ -173,9 +173,6 @@ impl<T> PriorityQueueReceiver<T> {
     ///
     /// This will early return if there are no elements in the queue.
     ///
-    /// This method is best suited if you only intend to pop one element, for better performance
-    /// on large queues see [`Self::try_iter`]
-    ///
     /// # Errors
     ///
     /// If the sender was dropped
@@ -193,15 +190,6 @@ impl<T> PriorityQueueReceiver<T> {
     /// If the sender was dropped
     pub(crate) fn pop(&mut self) -> Result<T, RecvError> {
         self.pop_inner(true).map(|e| e.unwrap())
-    }
-
-    /// Returns an iterator over the elements of the queue
-    /// this iterator will end when all elements have been consumed and will not wait for new ones.
-    pub(crate) fn try_iter(self) -> TryIter<T> {
-        TryIter {
-            receiver: self,
-            ended: false,
-        }
     }
 
     /// Returns an iterator over the elements of the queue
@@ -275,27 +263,6 @@ impl<T> Iterator for Iter<T> {
     }
 }
 impl<T> FusedIterator for Iter<T> {}
-
-/// If None is returned there are no more elements in the queue
-pub(crate) struct TryIter<T> {
-    receiver: PriorityQueueReceiver<T>,
-    ended: bool,
-}
-impl<T> Iterator for TryIter<T> {
-    type Item = Result<T, RecvError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.ended {
-            return None;
-        }
-
-        let res = self.receiver.pop_inner(false);
-        self.ended = res.is_err();
-
-        res.transpose()
-    }
-}
-impl<T> FusedIterator for TryIter<T> {}
 
 #[cfg(test)]
 mod tests {

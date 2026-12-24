@@ -6,7 +6,6 @@ use std::{
     borrow::Cow,
     fmt,
     hash::Hash,
-    sync::atomic::{AtomicUsize, Ordering::SeqCst},
 };
 
 /// A source of assets for this app to use.

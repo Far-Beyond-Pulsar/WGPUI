@@ -4,6 +4,10 @@
 //! queued. A job and the wake-up for it are published under the same lock, so a
 //! queued job cannot be left without a worker to run it.
 //!
+//! Workers start when a job finds none free, up to the pool's limit, and then
+//! stay: the limit is far above the number of cores so that jobs which block do
+//! not starve the others, and most apps never need that many.
+//!
 //! A delayed job waits on one timer thread, not on a worker: pending timers cost
 //! no thread, and a worker never sleeps on one.
 
@@ -22,6 +26,10 @@ pub(crate) const LANES: usize = 3;
 
 struct Ready<J> {
     lanes: [VecDeque<J>; LANES],
+    workers: usize,
+    /// Workers waiting for a job, including those woken for one but not
+    /// running yet, whose job is still queued.
+    idle: usize,
     stopped: bool,
 }
 
@@ -61,22 +69,42 @@ struct Timers<J> {
 }
 
 struct Shared<J> {
+    run: fn(J),
+    max_workers: usize,
     ready: Mutex<Ready<J>>,
     ready_changed: Condvar,
     timers: Mutex<Timers<J>>,
     timer_waiter: TimerWaiter,
 }
 
-impl<J> Shared<J> {
-    fn push(&self, lane: usize, job: J) {
+impl<J: Send + 'static> Shared<J> {
+    fn push(self: &Arc<Self>, lane: usize, job: J) {
         let mut ready = self.ready.lock();
         ready.lanes[lane].push_back(job);
+        let queued: usize = ready.lanes.iter().map(VecDeque::len).sum();
+        if queued > ready.idle && ready.workers < self.max_workers {
+            let shared = self.clone();
+            let started = std::thread::Builder::new()
+                .name(format!("ThreadPool worker {}", ready.workers))
+                .spawn(move || shared.work());
+            match started {
+                Ok(_) => {
+                    ready.workers += 1;
+                    return;
+                }
+                // The workers there are will get to it.
+                Err(error) if ready.workers > 0 => {
+                    log::error!("failed to start another background worker: {error}")
+                }
+                Err(error) => panic!("failed to start a background worker: {error}"),
+            }
+        }
         // Notified with the lock held: a worker is either already waiting, and
         // is woken, or will see the job when it next takes the lock.
         self.ready_changed.notify_one();
     }
 
-    fn work(&self, run: fn(J)) {
+    fn work(&self) {
         loop {
             let job = {
                 let mut ready = self.ready.lock();
@@ -87,18 +115,20 @@ impl<J> Shared<J> {
                     if let Some(job) = ready.lanes.iter_mut().find_map(VecDeque::pop_front) {
                         break job;
                     }
+                    ready.idle += 1;
                     self.ready_changed.wait(&mut ready);
+                    ready.idle -= 1;
                 }
             };
             // A panicking job must not take its worker with it. The panic hook
             // has already reported it.
-            if catch_unwind(AssertUnwindSafe(|| run(job))).is_err() {
+            if catch_unwind(AssertUnwindSafe(|| (self.run)(job))).is_err() {
                 log::error!("a background job panicked; its worker keeps running");
             }
         }
     }
 
-    fn run_timers(&self) {
+    fn run_timers(self: &Arc<Self>) {
         loop {
             let (due, next) = {
                 let mut timers = self.timers.lock();
@@ -131,11 +161,15 @@ pub(crate) struct ThreadPool<J: Send + 'static> {
 }
 
 impl<J: Send + 'static> ThreadPool<J> {
-    /// Starts `workers` worker threads and the timer thread; `run` runs a job.
-    pub(crate) fn new(workers: usize, run: fn(J)) -> Self {
+    /// A pool of up to `max_workers` workers; `run` runs a job.
+    pub(crate) fn new(max_workers: usize, run: fn(J)) -> Self {
         let shared = Arc::new(Shared {
+            run,
+            max_workers: max_workers.max(1),
             ready: Mutex::new(Ready {
                 lanes: std::array::from_fn(|_| VecDeque::new()),
+                workers: 0,
+                idle: 0,
                 stopped: false,
             }),
             ready_changed: Condvar::new(),
@@ -146,14 +180,6 @@ impl<J: Send + 'static> ThreadPool<J> {
             }),
             timer_waiter: TimerWaiter::new(),
         });
-
-        for index in 0..workers.max(1) {
-            let shared = shared.clone();
-            std::thread::Builder::new()
-                .name(format!("ThreadPool worker {index}"))
-                .spawn(move || shared.work(run))
-                .expect("failed to start a background worker thread");
-        }
 
         let timer_shared = shared.clone();
         std::thread::Builder::new()
@@ -336,6 +362,44 @@ mod tests {
     }
 
     const PATIENCE: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn workers_start_only_for_jobs_that_find_none_free() {
+        let pool = pool(3);
+        let workers = || pool.shared.ready.lock().workers;
+        assert_eq!(workers(), 0);
+
+        // One job at a time needs one worker.
+        let (done, finished) = mpsc::channel();
+        for _ in 0..20 {
+            let done = done.clone();
+            pool.queue(0, Box::new(move || done.send(()).unwrap()));
+            finished.recv_timeout(PATIENCE).unwrap();
+            let start = Instant::now();
+            while pool.shared.ready.lock().idle == 0 {
+                assert!(start.elapsed() < PATIENCE, "the worker never became free");
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(workers(), 1);
+
+        // Jobs that block get a worker each, up to the limit.
+        let (release, held) = mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        for _ in 0..8 {
+            let (held, done) = (held.clone(), done.clone());
+            pool.queue(0, Box::new(move || {
+                held.lock().recv().unwrap();
+                done.send(()).unwrap();
+            }));
+        }
+        assert_eq!(workers(), 3);
+        for _ in 0..8 {
+            release.send(()).unwrap();
+            finished.recv_timeout(PATIENCE).unwrap();
+        }
+        assert_eq!(workers(), 3);
+    }
 
     #[test]
     fn every_job_runs_while_many_threads_queue_and_delay() {

@@ -224,7 +224,7 @@ impl HeadlessWindow {
         selector: &str,
     ) -> Option<crate::Bounds<Pixels>> {
         self.handle
-            .update(cx, |_, window, _| window.rendered_frame.debug_bounds.get(selector).copied())
+            .update(cx, |_, window, _| window.rendered_frame.debug_bounds_of(selector))
             .ok()
             .flatten()
     }

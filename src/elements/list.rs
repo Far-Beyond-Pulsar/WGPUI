@@ -508,16 +508,6 @@ impl ListState {
         self.0.borrow_mut().set_offset_from_scrollbar(point);
     }
 
-    /// Update smooth scrolling state and return whether the visual offset changed, indicating that a re-render is needed.
-    fn update_smooth_scroll(&mut self) -> bool {
-        self.0.borrow_mut().smooth_scroll.update()
-    }
-
-    /// Get the current visual scroll offset, which may be different from the logical scroll offset if smooth scrolling is enabled.
-    fn visual_scroll_offset(&self) -> Pixels {
-        self.0.borrow().smooth_scroll.current()
-    }
-
     /// Returns the maximum scroll offset according to the items we have measured.
     /// This value remains constant while dragging to prevent the scrollbar from moving away unexpectedly.
     pub fn max_offset_for_scrollbar(&self) -> Size<Pixels> {
@@ -1263,8 +1253,10 @@ impl Element for List {
                 item.element.paint(window, cx);
             }
         });
+        if !self.state.0.borrow().smooth_scroll.animating {
+            return;
+        }
         let state = self.state.clone();
-
         window.on_next_frame(move |window, cx| {
             let mut state_inner = state.0.borrow_mut();
 
@@ -1372,6 +1364,40 @@ mod test {
     use gpui::{ScrollDelta, ScrollWheelEvent};
 
     use crate::{self as gpui, TestAppContext};
+
+    #[gpui::test]
+    fn a_list_wants_no_frame_unless_it_is_scrolling(cx: &mut TestAppContext) {
+        use crate::{Context, IntoElement, Render, Styled, Window, div, list, point, px};
+        struct View(super::ListState);
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |_, _, _| {
+                    div().h(px(20.)).into_any_element()
+                })
+                .size_full()
+            }
+        }
+        let state = super::ListState::new(200, super::ListAlignment::Top, px(20.)).measure_all();
+        let window: crate::AnyWindowHandle = cx.add_window(move |_, _| View(state)).into();
+        let test_window = cx.test_window(window);
+        window
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear();
+                window.present();
+                assert!(!test_window.frame_wanted());
+
+                let wheel = ScrollWheelEvent {
+                    position: point(px(5.), px(5.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-100.))),
+                    ..Default::default()
+                };
+                window.dispatch_event(crate::PlatformInput::ScrollWheel(wheel), cx);
+                window.draw(cx).clear();
+                window.present();
+                assert!(test_window.frame_wanted());
+            })
+            .unwrap();
+    }
 
     #[gpui::test]
     fn wheel_clamps_and_accumulates_each_event_once(cx: &mut TestAppContext) {
