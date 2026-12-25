@@ -707,10 +707,14 @@ impl Worker {
         target.retry_at = None;
         target.failures = 0;
         // Late latch: the newest packet, taken only now that an image is ours.
+        // So is a surface frame announced since: the renderer promotes the
+        // newest one while drawing, and answering it again would show the
+        // same picture twice.
         let (packet, credit_returned) = {
             let mut inbox = self.shared.inbox.lock();
             match inbox.slots.get_mut(&key) {
                 Some(slot) => {
+                    slot.surface_frame = false;
                     let packet = slot.pending.take();
                     let woken = packet.is_some() && std::mem::take(&mut slot.wants_credit);
                     (packet, woken)

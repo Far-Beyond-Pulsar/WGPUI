@@ -223,10 +223,10 @@ pub(crate) type WindowKey = u64;
 /// The one compositor core of a platform: every window's target, run by one
 /// of two drivers.
 ///
-/// - **Inline**: on the UI thread, which acquires, encodes and presents as it
-///   always did. Tests, the web, and the default.
-/// - **Threaded** (`WGPUI_COMPOSITOR_THREAD=1`, Windows): one thread, "UI
-///   compositor", owns every renderer and swapchain
+/// - **Inline**: on the UI thread, which acquires, encodes and presents.
+///   Tests, the web, Linux and macOS.
+/// - **Threaded** (Windows, unless [`crate::compositor_thread`] says
+///   otherwise): one thread, "UI compositor", owns every renderer and swapchain
 ///   ([`super::compositor_thread`]). The UI never waits on it except, for a
 ///   bounded time, at window close, renderer queries and shutdown.
 #[derive(Clone)]
