@@ -1,0 +1,38 @@
+# The HTTP client trait and types `gpui` re-exports as `gpui::http_client`, taken from Zed's `gpui_http_client`
+# 0.2.2 (Apache-2.0, see LICENSE-APACHE) without its `github_download` module. That module pulled in
+# `zed-async-tar` -> `xattr` 0.2.3, which does not compile against libc 0.2.190 or later (WGPUI#275).
+[package]
+name = "gpui_ce_http_client"
+version = "0.2.2"
+edition = "2024"
+license = "Apache-2.0"
+description = "The HTTP client types of gpui-ce"
+
+[features]
+test-support = []
+
+[lib]
+path = "src/http_client.rs"
+doctest = false
+
+[dependencies]
+anyhow = "1.0.86"
+bytes = "1.0"
+derive_more = { version = "2.1.1", features = ["deref"] }
+futures = "0.3"
+http = "1.1"
+http-body = "1.0"
+log = "0.4.16"
+parking_lot = "0.12.1"
+reqwest = { package = "zed-reqwest", version = "0.12.15-zed", default-features = false, features = [
+    "charset",
+    "http2",
+    "macos-system-configuration",
+    "multipart",
+    "rustls-tls-native-roots",
+    "socks",
+    "stream",
+] }
+serde = { version = "1.0.221", features = ["derive", "rc"] }
+serde_json = "1.0.144"
+url = "2.2"

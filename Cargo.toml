@@ -134,11 +134,8 @@ wgpu = { version = "31", default-features = false, features = [
 ] }
 arboard = { version = "3.6.1", features = ["wayland-data-control"] }
 font-kit = { version = "0.14.3", optional = true }
-http_client = { package = "gpui_http_client", version = "0.2.2" }
-# Capped: libc 0.2.190 removed the Linux/Android `ENOATTR` that `xattr` 0.2.3
-# (via `gpui_http_client` -> `zed-async-tar`) still names. The cap applies to
-# the whole dependency graph. Remove it with that chain (WGPUI#275).
-libc = ">=0.2, <0.2.190"
+http_client = { package = "gpui_ce_http_client", path = "http_client" }
+libc = "0.2"
 num_cpus = "1.13"
 open = "5.3.5"
 opener = { version = "0.8.4", features = ["reveal"] }
@@ -194,7 +191,7 @@ env_logger = "0.11"
 collections = { package = "gpui_collections", version = "0.2.2", features = [
     "test-support",
 ] }
-http_client = { package = "gpui_http_client", version = "0.2.2", features = [
+http_client = { package = "gpui_ce_http_client", path = "http_client", features = [
     "test-support",
 ] }
 lyon = { version = "1.0", features = ["extra"] }
