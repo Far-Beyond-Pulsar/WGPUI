@@ -314,28 +314,12 @@ impl WgpuSurfaceHandle {
     /// [`present_synced_silent`](Self::present_synced_silent) has not been
     /// composited yet.
     ///
-    /// Use this to apply backpressure in an external render thread. The triple
-    /// buffer keeps only one `ready` frame, so anything produced while this is
-    /// true is discarded — the render is wasted work, but its GPU submission
-    /// and per-frame allocations still cost memory. Without backpressure an
-    /// uncapped render thread outruns the compositor without bound.
-    ///
-    /// Always pair this with a timeout rather than waiting indefinitely: the
-    /// fast-blit presentation path does not advance the composited generation,
-    /// so this can remain true while frames are in fact reaching the screen.
+    /// A producer need not wait for it: the next frame replaces one not taken,
+    /// so an external render thread can run at its own rate, bounded by how
+    /// many of its frames the GPU still works on (`Queue::on_submitted_work_done`).
+    /// One that wants to draw only what will be shown skips while this is true.
     pub fn has_unconsumed_frame(&self) -> bool {
         self.inner.registry.has_unconsumed_frame(self.inner.surface_id)
-    }
-
-    /// Call `waker` each time the compositor takes this surface's frame
-    /// (`None`: stop): a producer holding back on
-    /// [`has_unconsumed_frame`](Self::has_unconsumed_frame) waits on it
-    /// rather than polling. Runs on the compositor's thread; it must only
-    /// signal, never block.
-    pub fn set_consumed_waker(&self, waker: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
-        self.inner
-            .registry
-            .set_consumed_waker(self.inner.surface_id, waker);
     }
 
     /// Current size in device pixels.

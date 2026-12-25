@@ -1237,7 +1237,8 @@ pub(crate) fn record_frame_pacing(is_full_draw: bool) {
 /// does not vary frame-to-frame today. See `set_present_mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PresentMode {
-    /// Vsync enabled (`wgpu::PresentMode::Fifo`), the default.
+    /// Vsync enabled (`wgpu::PresentMode::Fifo`), the default where the surface
+    /// has no `Mailbox`.
     #[default]
     Fifo,
     /// `wgpu::PresentMode::Mailbox`.

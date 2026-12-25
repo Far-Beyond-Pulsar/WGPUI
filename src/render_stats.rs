@@ -636,9 +636,10 @@ mod tests {
 static UNCAPPED_PRESENTATION: AtomicBool = AtomicBool::new(false);
 
 /// Lift (or restore) the presentation cap process-wide. While set, each window's
-/// renderer switches its swapchain from vsync (`Fifo`) to the best non-vsync
-/// present mode the surface supports, so presentation is no longer limited to the
-/// display refresh rate. Used by the profiler's "uncap frame rate" recording option.
+/// renderer switches its swapchain to the present mode that waits least
+/// (`Immediate`, which may tear), so presentation is not limited by the display
+/// even where `Mailbox` is not offered. Used by the profiler's "uncap frame rate"
+/// recording option.
 pub fn set_uncapped_presentation(uncapped: bool) {
     UNCAPPED_PRESENTATION.store(uncapped, Ordering::Relaxed);
 }

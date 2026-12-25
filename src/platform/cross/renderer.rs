@@ -1894,12 +1894,19 @@ impl WgpuRenderer {
             surface_capabilities.alpha_modes[0]
         };
 
-        // allow overriding vsync behaviour.  The default is `Fifo` (vsync
-        // enabled) which is what `wgpu` considers the safest presentation mode.
-        // Setting `GPUI_DISABLE_VSYNC=1` in the environment will switch to
-        // `Immediate`, which drops frames at the display's full rate.  A more
-        // fine‑grained control (`GPUI_PRESENT_MODE=mailbox|fifo|immediate`) is
-        // also supported for experimentation.
+        // `Mailbox` where the surface offers it: a frame replaces the one still
+        // waiting for the display, so nobody waits for the display and nothing
+        // tears. Else `Fifo` (vsync), which every surface has.
+        // `GPUI_PRESENT_MODE=mailbox|fifo|immediate` overrides it, and
+        // `GPUI_DISABLE_VSYNC=1` asks for `Immediate` (tears).
+        let tear_free = if surface_capabilities
+            .present_modes
+            .contains(&wgpu::PresentMode::Mailbox)
+        {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::Fifo
+        };
         let present_mode = std::env::var("GPUI_PRESENT_MODE")
             .ok()
             .and_then(|s| match s.to_lowercase().as_str() {
@@ -1912,7 +1919,7 @@ impl WgpuRenderer {
                 if std::env::var("GPUI_DISABLE_VSYNC").is_ok() {
                     wgpu::PresentMode::Immediate
                 } else {
-                    wgpu::PresentMode::Fifo
+                    tear_free
                 }
             });
 
@@ -2490,8 +2497,9 @@ impl WgpuRenderer {
             .device
             .push_error_scope(wgpu::ErrorFilter::Validation);
         let texture = {
-            // Blocks until the presentation engine frees an image: under
-            // vsync this is waiting, not work, and needs its own name.
+            // Blocks until the presentation engine frees an image: that is
+            // waiting (for the display under `Fifo`, else for the GPU to reach
+            // an earlier frame), not work, and needs its own name.
             wgpui_scope!("wgpui: acquire swapchain");
             let surface = self.surface.as_ref()?;
             #[cfg(target_os = "macos")]
@@ -3104,7 +3112,7 @@ impl WgpuRenderer {
     }
 
     /// Get the image the next frame is drawn into: the swapchain's (blocks
-    /// under vsync until one is free) or the headless target. `None` skips
+    /// until one is free) or the headless target. `None` skips
     /// the frame (minimized, occluded, outdated); nothing was consumed, so
     /// it can be retried intact.
     pub(crate) fn acquire(&mut self) -> Option<AcquiredFrame> {
@@ -4813,8 +4821,8 @@ impl WgpuRenderer {
     }
 
     /// Follow the process-wide "uncapped presentation" switch (see
-    /// `render_stats::set_uncapped_presentation`): swap vsync `Fifo` for the best
-    /// non-vsync mode the surface supports while a profiling recording has the
+    /// `render_stats::set_uncapped_presentation`): swap the default mode for the
+    /// one that waits least, tearing or not, while a profiling recording has the
     /// frame-rate cap lifted, and back afterwards. A no-op unless it changed.
     fn sync_present_mode(&mut self) {
         let want = if crate::render_stats::uncapped_presentation() {
