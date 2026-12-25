@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use refineable::Refineable as _;
 
 use crate::{
-    App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
+    App, Bounds, Element, ElementId, EntityId, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
     MouseButton, Pixels, Style, StyleRefinement, Styled, Window,
     platform::cross::surface_registry::{SurfaceId, SurfaceRegistry},
 };
@@ -349,16 +349,10 @@ impl WgpuSurfaceHandle {
     }
 
     /// Defer a resize until a later time, without starting texture reallocation yet.
-    pub fn defer_resize(&self, width: u32, height: u32) {
-        let current_size = self.size();
-        if current_size == (width, height) {
-            return;
-        }
+    /// Returns whether none was deferred before.
+    pub fn defer_resize(&self, width: u32, height: u32) -> bool {
         let mut deferred = self.inner.deferred_resize.lock().unwrap();
-        if deferred.map_or(false, |pending_size| pending_size == (width, height)) {
-            return;
-        }
-        *deferred = Some((width, height));
+        deferred.replace((width, height)).is_none()
     }
 
     /// Take any deferred resize request, returning the target size.
@@ -467,6 +461,18 @@ impl WgpuSurfaceHandle {
     }
 }
 
+/// Paint `view` again once nothing holds back `handle`'s deferred resize: the
+/// end of a resize paints nothing by itself, and only a prepaint applies it.
+fn repaint_when_released(handle: WgpuSurfaceHandle, view: EntityId, window: &Window) {
+    window.on_next_frame(move |window, cx| {
+        if window.pressed_mouse_button() == Some(MouseButton::Left) || window.is_window_resizing() {
+            repaint_when_released(handle, view, window);
+        } else if handle.take_deferred_resize().is_some() {
+            cx.notify(view);
+        }
+    });
+}
+
 /// Create a `WgpuSurface` element from an existing handle.
 pub fn wgpu_surface(handle: WgpuSurfaceHandle) -> WgpuSurface {
     WgpuSurface {
@@ -554,30 +560,26 @@ impl Element for WgpuSurface {
         let left_pressed = window.pressed_mouse_button() == Some(MouseButton::Left);
         let window_resizing = window.is_window_resizing();
 
-        if pixel_w != cur_w || pixel_h != cur_h {
-            if self.defer_resize_until_mouse_up && (left_pressed || window_resizing) {
-                // If a realloc was in flight from a previous flush, cancel the
-                // pending target so the bg thread exits without completing a
-                // now-stale resize. The compositor keeps showing the stretched frame.
-                if self.handle.inner.is_resizing.load(Ordering::Acquire) {
-                    self.handle.cancel_pending_resize();
-                }
-                self.handle.defer_resize(pixel_w, pixel_h);
-            } else {
+        let resized = (pixel_w, pixel_h) != (cur_w, cur_h);
+        let held = self.defer_resize_until_mouse_up && (left_pressed || window_resizing);
+
+        if resized && held {
+            // If a realloc was in flight from a previous flush, cancel the
+            // pending target so the bg thread exits without completing a
+            // now-stale resize. The compositor keeps showing the stretched frame.
+            if self.handle.inner.is_resizing.load(Ordering::Acquire) {
+                self.handle.cancel_pending_resize();
+            }
+            if self.handle.defer_resize(pixel_w, pixel_h) {
+                repaint_when_released(self.handle.clone(), window.current_view(), window);
+            }
+        } else {
+            // A size put off earlier is older than the element's own.
+            self.handle.take_deferred_resize();
+            if resized {
                 self.handle.request_resize(pixel_w, pixel_h);
                 if let Some(cb) = &self.on_resize {
                     cb(pixel_w, pixel_h, &self.handle);
-                }
-            }
-        }
-
-        if self.defer_resize_until_mouse_up && !left_pressed && !window_resizing {
-            if let Some((pending_w, pending_h)) = self.handle.take_deferred_resize() {
-                if (pending_w, pending_h) != (cur_w, cur_h) {
-                    self.handle.request_resize(pending_w, pending_h);
-                    if let Some(cb) = &self.on_resize {
-                        cb(pending_w, pending_h, &self.handle);
-                    }
                 }
             }
         }
@@ -689,5 +691,103 @@ mod device_loss_tests {
             !std::sync::Arc::ptr_eq(&second.device_lost_flag(), &first.device_lost_flag()),
             "the new surface is on the new device"
         );
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use crate::{
+        AppContext as _, Context, Entity, IntoElement, ParentElement, Pixels, Render, Size, Styled,
+        TestAppContext, VisualTestContext, WgpuSurfaceHandle, Window, div, px, size,
+    };
+
+    /// A cached viewport, as the editor's: nothing paints it but itself.
+    struct Viewport(WgpuSurfaceHandle);
+
+    impl Render for Viewport {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            super::wgpu_surface(self.0.clone())
+                .defer_resize_until_mouse_up(true)
+                .size_full()
+        }
+    }
+
+    #[derive(Default)]
+    struct Root(Option<Entity<Viewport>>);
+
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().children(self.0.clone())
+        }
+    }
+
+    fn resize(cx: &mut VisualTestContext, to: Size<Pixels>) {
+        cx.simulate_resize(to);
+        cx.run_until_parked();
+    }
+
+    /// The resize is over: the platform's next frames, without an input or a
+    /// repaint asked for from outside.
+    fn finish_resizing(cx: &mut VisualTestContext) {
+        cx.update(|window, _| window.resizing_window.set(false));
+        for _ in 0..3 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+    }
+
+    fn wait_for_size(surface: &WgpuSurfaceHandle, expected: (u32, u32)) {
+        let started = std::time::Instant::now();
+        while surface.is_resize_pending() && started.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(surface.size(), expected);
+    }
+
+    #[crate::test]
+    fn a_surface_takes_the_size_its_window_ends_at(cx: &mut TestAppContext) {
+        let (root, cx) = cx.add_window_view(|_, _| Root::default());
+        if !cx.update(|window, _| window.use_test_gpu_device()) {
+            return; // No GPU adapter here.
+        }
+        let pixels = |cx: &mut VisualTestContext, of: Size<Pixels>| {
+            let scale = cx.update(|window, _| window.scale_factor());
+            (
+                (of.width.0 * scale).round() as u32,
+                (of.height.0 * scale).round() as u32,
+            )
+        };
+        let (large, small) = (size(px(800.), px(600.)), size(px(300.), px(200.)));
+        let (large_pixels, small_pixels) = (pixels(cx, large), pixels(cx, small));
+        resize(cx, large);
+        finish_resizing(cx);
+        let surface = cx.update(|window, _| {
+            window
+                .create_wgpu_surface(
+                    large_pixels.0,
+                    large_pixels.1,
+                    wgpu::TextureFormat::Rgba8UnormSrgb,
+                )
+                .expect("a surface on the test device")
+        });
+        root.update(cx, |root, cx| {
+            root.0 = Some(cx.new(|_| Viewport(surface.clone())));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(surface.size(), large_pixels);
+
+        resize(cx, small);
+        assert_eq!(surface.size(), large_pixels, "held back while resizing");
+        finish_resizing(cx);
+        wait_for_size(&surface, small_pixels);
+
+        // Out and back again: the size in between is not taken afterwards.
+        resize(cx, large);
+        resize(cx, small);
+        finish_resizing(cx);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        wait_for_size(&surface, small_pixels);
     }
 }
