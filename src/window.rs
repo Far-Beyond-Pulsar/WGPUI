@@ -19,7 +19,7 @@ use crate::{
     DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect,
     ElementGeometry, Entity, EntityId, EventEmitter, FileDropEvent, Filter, FilterBoundary, FontId,
     FrameCaptureRequest, Global, GlobalElementId, GlyphId, GpuSpecs, Hsla, InputHandler,
-    InstanceKey, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, KeyUpEvent, Keystroke,
+    InstanceKey, IsZero, KeyBinding, KeyBindingId, KeyContext, KeyDownEvent, KeyEvent, KeyUpEvent, Keystroke,
     KeystrokeEvent, LayerId, LayerKey, LayerPolicy, LayerTransform, LayoutId, LineLayoutIndex,
     Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseDownEvent, MouseEvent,
     MouseExitEvent, MouseMoveEvent, MouseUpEvent, Path, Pixels, PlatformAtlas, PlatformDisplay,
@@ -1224,7 +1224,7 @@ impl FocusHandle {
             .dispatch_tree
             .focusable_node_id(self.id)
         {
-            window.dispatch_action_on_node(node_id, action, ActionOrigin::Programmatic, cx);
+            window.dispatch_action_on_node(node_id, action, ActionOrigin::Programmatic, None, cx);
         }
     }
 }
@@ -3238,6 +3238,7 @@ impl Window {
                         node_id,
                         action.as_ref(),
                         ActionOrigin::Programmatic,
+                        None,
                         cx,
                     );
                 })
@@ -8844,6 +8845,7 @@ impl Window {
                 node_id,
                 binding.action.as_ref(),
                 ActionOrigin::Keyboard { is_held },
+                binding.dispatch_id(),
                 cx,
             );
             if !cx.propagate_event {
@@ -8906,9 +8908,10 @@ impl Window {
         node_id: DispatchNodeId,
         action: &dyn Action,
         origin: ActionOrigin,
+        binding_id: Option<KeyBindingId>,
         cx: &mut App,
     ) -> bool {
-        cx.with_action_origin(origin, |cx| {
+        cx.with_action_dispatch(origin, binding_id, |cx| {
             self.dispatch_action_on_node_inner(node_id, action, cx)
         })
     }

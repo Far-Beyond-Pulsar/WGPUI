@@ -641,7 +641,8 @@ mod tests {
 
     use crate::{
         Action, ActionOrigin, ActionRegistry, App, Bounds, Context, DispatchTree, FocusHandle,
-        InputHandler, IntoElement, KeyBinding, KeyContext, Keymap, Pixels, Point, Render,
+        InputHandler, IntoElement, KeyBinding, KeyBindingId, KeyBindingMetaIndex, KeyContext, Keymap,
+        Pixels, Point, Render,
         TestAppContext, UTF16Selection, VisualTestContext, Window,
     };
 
@@ -922,22 +923,43 @@ mod tests {
         cx.run_until_parked();
     }
 
+    #[test]
+    fn binding_dispatch_identity_is_independent_of_metadata() {
+        let create = || KeyBinding::new("ctrl-k", crate::NoAction, None)
+            .with_meta(KeyBindingMetaIndex(0));
+        let unmanaged = create();
+        let managed = create().with_dispatch_id();
+        let other = create().with_dispatch_id();
+        assert_eq!(unmanaged.dispatch_id(), None);
+        assert_eq!(unmanaged.meta(), managed.meta());
+        assert!(managed.dispatch_id().is_some());
+        assert_ne!(managed.dispatch_id(), other.dispatch_id());
+        assert_eq!(
+            managed.dispatch_id(),
+            managed.clone().with_dispatch_id().dispatch_id()
+        );
+    }
+
     #[crate::test]
     fn key_dispatch_preserves_repeat_and_nested_origin(cx: &mut TestAppContext) {
         struct ActionView {
             focus: FocusHandle,
+            chord_id: Option<KeyBindingId>,
             trace: Rc<RefCell<Vec<(&'static str, ActionOrigin)>>>,
         }
 
         impl Render for ActionView {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 let focus = self.focus.clone();
+                let chord_id = self.chord_id;
                 let trace = self.trace.clone();
                 div()
                     .track_focus(&self.focus)
                     .on_action(move |_: &Chord, window, cx| {
+                        assert_eq!(cx.key_binding_id(), chord_id);
                         trace.borrow_mut().push(("chord", cx.action_origin()));
                         focus.dispatch_action(&Direct, window, cx);
+                        assert_eq!(cx.key_binding_id(), chord_id);
                         trace.borrow_mut().push(("outer", cx.action_origin()));
                     })
                     .on_key_down({
@@ -956,16 +978,20 @@ mod tests {
             }
         }
 
+        let chord = KeyBinding::new("ctrl-k ctrl-s", Chord, None).with_dispatch_id();
+        let fallback = KeyBinding::new("ctrl-k", Fallback, None).with_dispatch_id();
+        let fallback_id = fallback.dispatch_id();
         let trace = Rc::new(RefCell::new(Vec::new()));
         let (input, cx) = cx.add_window_view(|_, cx| ActionView {
             focus: cx.focus_handle(),
+            chord_id: chord.dispatch_id(),
             trace: trace.clone(),
         });
         let focus = input.update(cx, |input, _| input.focus.clone());
         let _subscriptions = cx.update(|window, cx| {
             cx.bind_keys([
-                KeyBinding::new("ctrl-k", Fallback, None),
-                KeyBinding::new("ctrl-k ctrl-s", Chord, None),
+                fallback,
+                chord,
                 KeyBinding::new("ctrl-o a", Chord, None),
             ]);
             window.focus(&focus, cx);
@@ -974,13 +1000,17 @@ mod tests {
             cx.on_action({
                 let trace = trace.clone();
                 move |_: &Direct, cx| {
+                    assert_eq!(cx.key_binding_id(), None);
                     trace.borrow_mut().push(("direct", cx.action_origin()));
                     cx.propagate();
                 }
             });
             cx.on_action({
                 let trace = trace.clone();
-                move |_: &Fallback, cx| trace.borrow_mut().push(("fallback", cx.action_origin()))
+                move |_: &Fallback, cx| {
+                    assert_eq!(cx.key_binding_id(), fallback_id);
+                    trace.borrow_mut().push(("fallback", cx.action_origin()));
+                }
             });
             let intercepted = {
                 let trace = trace.clone();
@@ -1054,6 +1084,7 @@ mod tests {
             [("intercept", held), ("intercept", fresh), ("raw", held)]
         );
 
+        cx.update(|_, cx| assert_eq!(cx.key_binding_id(), None));
         cx.dispatch_action(Direct);
         cx.dispatch_action(Direct);
         assert_eq!(

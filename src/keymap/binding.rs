@@ -1,4 +1,8 @@
-use std::rc::Rc;
+use std::{
+    num::NonZeroU64,
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use crate::{
     Action, AsKeystroke, DummyKeyboardMapper, InvalidKeystrokeError, KeyBindingContextPredicate,
@@ -12,6 +16,7 @@ pub struct KeyBinding {
     pub(crate) keystrokes: SmallVec<[KeybindingKeystroke; 2]>,
     pub(crate) context_predicate: Option<Rc<KeyBindingContextPredicate>>,
     pub(crate) meta: Option<KeyBindingMetaIndex>,
+    dispatch_id: Option<KeyBindingId>,
     /// The json input string used when building the keybinding, if any
     pub(crate) action_input: Option<SharedString>,
 }
@@ -23,6 +28,7 @@ impl Clone for KeyBinding {
             keystrokes: self.keystrokes.clone(),
             context_predicate: self.context_predicate.clone(),
             meta: self.meta,
+            dispatch_id: self.dispatch_id,
             action_input: self.action_input.clone(),
         }
     }
@@ -70,6 +76,7 @@ impl KeyBinding {
             action,
             context_predicate,
             meta: None,
+            dispatch_id: None,
             action_input,
         })
     }
@@ -83,6 +90,18 @@ impl KeyBinding {
     /// Set the metadata for this binding.
     pub fn set_meta(&mut self, meta: KeyBindingMetaIndex) {
         self.meta = Some(meta);
+    }
+
+    /// Assign a runtime dispatch identity if this binding does not already have one.
+    /// Clones of an identified binding retain the same identity.
+    pub fn with_dispatch_id(mut self) -> Self {
+        self.dispatch_id.get_or_insert_with(KeyBindingId::next);
+        self
+    }
+
+    /// The opt-in identity of this binding, independent of keymap metadata.
+    pub fn dispatch_id(&self) -> Option<KeyBindingId> {
+        self.dispatch_id
     }
 
     /// Check if the given keystrokes match this binding.
@@ -141,3 +160,17 @@ impl std::fmt::Debug for KeyBinding {
 /// associated with the binding, such as the source of the binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KeyBindingMetaIndex(pub u32);
+
+/// An opaque runtime identity for an opted-in key binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KeyBindingId(NonZeroU64);
+
+impl KeyBindingId {
+    fn next() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("key binding dispatch identities exhausted");
+        Self(NonZeroU64::new(id).expect("key binding dispatch identities start at one"))
+    }
+}
