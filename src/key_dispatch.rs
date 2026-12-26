@@ -50,8 +50,8 @@
 //!  KeyBinding::new("cmd-k left", pane::SplitLeft, Some("Pane"))
 
 use crate::{
-    Action, ActionRegistry, App, DispatchPhase, EntityId, FocusId, KeyBinding, KeyContext, Keymap,
-    Keystroke, ModifiersChangedEvent, Window,
+    Action, ActionRegistry, App, DispatchPhase, EntityId, FocusId, KeyBinding, KeyContext,
+    KeyDownEvent, Keymap, ModifiersChangedEvent, Window,
 };
 use collections::FxHashMap;
 use smallvec::SmallVec;
@@ -118,19 +118,10 @@ impl ReusedSubtree {
     }
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub(crate) struct Replay {
-    pub(crate) keystroke: Keystroke,
+    pub(crate) event: KeyDownEvent,
     pub(crate) bindings: SmallVec<[KeyBinding; 1]>,
-}
-
-#[derive(Default, Debug)]
-pub(crate) struct DispatchResult {
-    pub(crate) pending: SmallVec<[Keystroke; 1]>,
-    pub(crate) pending_has_binding: bool,
-    pub(crate) bindings: SmallVec<[KeyBinding; 1]>,
-    pub(crate) to_replay: SmallVec<[Replay; 1]>,
-    pub(crate) context_stack: Vec<KeyContext>,
 }
 
 type KeyListener = Rc<dyn Fn(&dyn Any, DispatchPhase, &mut Window, &mut App)>;
@@ -518,108 +509,38 @@ impl DispatchTree {
         }
     }
 
-    fn bindings_for_input(
+    pub fn match_input(
         &self,
-        input: &[Keystroke],
-        dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
-    ) -> (SmallVec<[KeyBinding; 1]>, bool, Vec<KeyContext>) {
-        let context_stack: Vec<KeyContext> = dispatch_path
-            .iter()
-            .filter_map(|node_id| self.node(*node_id).context.clone())
-            .collect();
-
-        let (bindings, partial) = self
-            .keymap
+        input: &[KeyDownEvent],
+        contexts: &[KeyContext],
+        eligible: &impl Fn(&KeyBinding, &[KeyDownEvent]) -> bool,
+    ) -> (SmallVec<[KeyBinding; 1]>, bool) {
+        self.keymap
             .borrow()
-            .bindings_for_input(input, &context_stack);
-        (bindings, partial, context_stack)
+            .bindings_for_input_filtered(input, contexts, |binding| eligible(binding, input))
     }
 
-    /// dispatch_key processes the keystroke
-    /// input should be set to the value of `pending` from the previous call to dispatch_key.
-    /// This returns three instructions to the input handler:
-    /// - bindings: any bindings to execute before processing this keystroke
-    /// - pending: the new set of pending keystrokes to store
-    /// - to_replay: any keystroke that had been pushed to pending, but are no-longer matched,
-    ///   these should be replayed first.
-    pub fn dispatch_key(
-        &mut self,
-        mut input: SmallVec<[Keystroke; 1]>,
-        keystroke: Keystroke,
-        dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
-    ) -> DispatchResult {
-        input.push(keystroke.clone());
-        let (bindings, pending, context_stack) = self.bindings_for_input(&input, dispatch_path);
-
-        if pending {
-            return DispatchResult {
-                pending: input,
-                pending_has_binding: !bindings.is_empty(),
-                context_stack,
-                ..Default::default()
-            };
-        } else if !bindings.is_empty() {
-            return DispatchResult {
-                bindings,
-                context_stack,
-                ..Default::default()
-            };
-        } else if input.len() == 1 {
-            return DispatchResult {
-                context_stack,
-                ..Default::default()
-            };
-        }
-        input.pop();
-
-        let (suffix, mut to_replay) = self.replay_prefix(input, dispatch_path);
-
-        let mut result = self.dispatch_key(suffix, keystroke, dispatch_path);
-        to_replay.extend(result.to_replay);
-        result.to_replay = to_replay;
-        result
-    }
-
-    /// If the user types a matching prefix of a binding and then waits for a timeout
-    /// flush_dispatch() converts any previously pending input to replay events.
-    pub fn flush_dispatch(
-        &mut self,
-        input: SmallVec<[Keystroke; 1]>,
-        dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
-    ) -> SmallVec<[Replay; 1]> {
-        let (suffix, mut to_replay) = self.replay_prefix(input, dispatch_path);
-
-        if !suffix.is_empty() {
-            to_replay.extend(self.flush_dispatch(suffix, dispatch_path))
-        }
-
-        to_replay
-    }
-
-    /// Converts the longest prefix of input to a replay event and returns the rest.
-    fn replay_prefix(
+    pub fn replay_prefix(
         &self,
-        mut input: SmallVec<[Keystroke; 1]>,
-        dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
-    ) -> (SmallVec<[Keystroke; 1]>, SmallVec<[Replay; 1]>) {
-        let mut to_replay: SmallVec<[Replay; 1]> = Default::default();
-        for last in (0..input.len()).rev() {
-            let (bindings, _, _) = self.bindings_for_input(&input[0..=last], dispatch_path);
+        input: &mut SmallVec<[KeyDownEvent; 1]>,
+        max_strokes: usize,
+        contexts: &[KeyContext],
+        eligible: &impl Fn(&KeyBinding, &[KeyDownEvent]) -> bool,
+    ) -> Replay {
+        for length in (1..=max_strokes).rev() {
+            let (bindings, _) = self.match_input(&input[..length], contexts, eligible);
             if !bindings.is_empty() {
-                to_replay.push(Replay {
-                    keystroke: input.drain(0..=last).next_back().unwrap(),
-                    bindings,
-                });
-                break;
+                let event = input
+                    .drain(..length)
+                    .next_back()
+                    .expect("matched prefix includes its triggering event");
+                return Replay { event, bindings };
             }
         }
-        if to_replay.is_empty() {
-            to_replay.push(Replay {
-                keystroke: input.remove(0),
-                ..Default::default()
-            });
+        Replay {
+            event: input.remove(0),
+            bindings: SmallVec::new(),
         }
-        (input, to_replay)
     }
 
     pub(crate) fn is_in_subtree(&self, node: DispatchNodeId, root: DispatchNodeId) -> bool {
@@ -707,17 +628,21 @@ impl DispatchTree {
 #[cfg(test)]
 mod tests {
     use crate::{
-        self as gpui, DispatchResult, Element, ElementId, GlobalElementId, InspectorElementId,
-        Keystroke, LayoutId, Style,
+        self as gpui, Element, ElementId, GlobalElementId, InspectorElementId,
+        InteractiveElement as _, KeyDownEvent, Keystroke, LayoutId, PlatformInput,
+        StatefulInteractiveElement as _, Style, div,
     };
     use core::panic;
-    use smallvec::SmallVec;
-    use std::{cell::RefCell, ops::Range, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        ops::Range,
+        rc::Rc,
+    };
 
     use crate::{
-        Action, ActionRegistry, App, Bounds, Context, DispatchTree, FocusHandle, InputHandler,
-        IntoElement, KeyBinding, KeyContext, Keymap, Pixels, Point, Render, TestAppContext,
-        UTF16Selection, Window,
+        Action, ActionOrigin, ActionRegistry, App, Bounds, Context, DispatchTree, FocusHandle,
+        InputHandler, IntoElement, KeyBinding, KeyContext, Keymap, Pixels, Point, Render,
+        TestAppContext, UTF16Selection, VisualTestContext, Window,
     };
 
     #[derive(PartialEq, Eq)]
@@ -783,187 +708,181 @@ mod tests {
             KeyBinding::new("space f g", TestAction, Some("ContextB")),
         ];
         let keymap = Rc::new(RefCell::new(Keymap::new(bindings)));
-        let mut tree = DispatchTree::new(keymap, Rc::new(ActionRegistry::default()));
+        let tree = DispatchTree::new(keymap, Rc::new(ActionRegistry::default()));
 
-        type DispatchPath = SmallVec<[super::DispatchNodeId; 32]>;
-        fn dispatch(
-            tree: &mut DispatchTree,
-            pending: SmallVec<[Keystroke; 1]>,
-            key: &str,
-            path: &DispatchPath,
-        ) -> DispatchResult {
-            tree.dispatch_key(pending, Keystroke::parse(key).unwrap(), path)
+        let event = |key| KeyDownEvent {
+            keystroke: Keystroke::parse(key).unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        let (bindings, pending) = tree.match_input(&[event("ctrl-b")], &[], &|_, _| true);
+        assert!(pending);
+        assert!(bindings.is_empty());
+
+        let (bindings, pending) =
+            tree.match_input(&[event("ctrl-b"), event("h")], &[], &|_, _| true);
+        assert!(!pending);
+        assert_eq!(bindings.len(), 1);
+
+        let contexts = [KeyContext::parse("ContextB").unwrap()];
+        let (bindings, pending) = tree.match_input(&[event("space")], &contexts, &|_, _| true);
+        assert!(pending);
+        assert!(bindings.is_empty());
+    }
+
+    #[derive(Clone)]
+    struct CustomElement {
+        focus_handle: FocusHandle,
+        text: Rc<RefCell<String>>,
+        marked: Rc<Cell<bool>>,
+    }
+    impl CustomElement {
+        fn new(cx: &mut Context<Self>) -> Self {
+            Self {
+                focus_handle: cx.focus_handle(),
+                text: Rc::default(),
+                marked: Rc::default(),
+            }
+        }
+    }
+    impl Element for CustomElement {
+        type RequestLayoutState = ();
+
+        type PrepaintState = ();
+
+        fn id(&self) -> Option<ElementId> {
+            Some("custom".into())
+        }
+        fn source_location(&self) -> Option<&'static panic::Location<'static>> {
+            None
+        }
+        fn request_layout(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> (LayoutId, Self::RequestLayoutState) {
+            (window.request_layout(Style::default(), [], cx), ())
+        }
+        fn prepaint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: Bounds<Pixels>,
+            _: &mut Self::RequestLayoutState,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> Self::PrepaintState {
+            window.set_focus_handle(&self.focus_handle, cx);
+        }
+        fn paint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: Bounds<Pixels>,
+            _: &mut Self::RequestLayoutState,
+            _: &mut Self::PrepaintState,
+            window: &mut Window,
+            cx: &mut App,
+        ) {
+            let mut key_context = KeyContext::default();
+            key_context.add("Terminal");
+            window.set_key_context(key_context);
+            window.handle_input(&self.focus_handle, self.clone(), cx);
+            window.on_action(std::any::TypeId::of::<TestAction>(), 0, |_, _, _, _| {});
+        }
+    }
+    impl IntoElement for CustomElement {
+        type Element = Self;
+
+        fn into_element(self) -> Self::Element {
+            self
+        }
+    }
+
+    impl InputHandler for CustomElement {
+        fn selected_text_range(
+            &mut self,
+            _: bool,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<UTF16Selection> {
+            None
         }
 
-        let dispatch_path: DispatchPath = SmallVec::new();
-        let result = dispatch(&mut tree, SmallVec::new(), "ctrl-b", &dispatch_path);
-        assert_eq!(result.pending.len(), 1);
-        assert!(!result.pending_has_binding);
+        fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
+            self.marked.get().then_some(0..1)
+        }
 
-        let result = dispatch(&mut tree, result.pending, "h", &dispatch_path);
-        assert_eq!(result.pending.len(), 0);
-        assert_eq!(result.bindings.len(), 1);
-        assert!(!result.pending_has_binding);
+        fn text_for_range(
+            &mut self,
+            _: Range<usize>,
+            _: &mut Option<Range<usize>>,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<String> {
+            None
+        }
 
-        let node_id = tree.push_node();
-        tree.set_key_context(KeyContext::parse("ContextB").unwrap());
-        tree.pop_node();
+        fn replace_text_in_range(
+            &mut self,
+            replacement_range: Option<Range<usize>>,
+            text: &str,
+            _: &mut Window,
+            _: &mut App,
+        ) {
+            if replacement_range.is_some() {
+                unimplemented!()
+            }
+            self.marked.set(false);
+            self.text.borrow_mut().push_str(text)
+        }
 
-        let dispatch_path = tree.dispatch_path(node_id);
-        let result = dispatch(&mut tree, SmallVec::new(), "space", &dispatch_path);
+        fn replace_and_mark_text_in_range(
+            &mut self,
+            replacement_range: Option<Range<usize>>,
+            new_text: &str,
+            _: Option<Range<usize>>,
+            _: &mut Window,
+            _: &mut App,
+        ) {
+            if replacement_range.is_some() {
+                unimplemented!()
+            }
+            self.marked.set(!new_text.is_empty());
+        }
 
-        assert_eq!(result.pending.len(), 1);
-        assert!(!result.pending_has_binding);
+        fn unmark_text(&mut self, _: &mut Window, _: &mut App) {
+            self.marked.set(false);
+        }
+
+        fn bounds_for_range(
+            &mut self,
+            _: Range<usize>,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<Bounds<Pixels>> {
+            None
+        }
+
+        fn character_index_for_point(
+            &mut self,
+            _: Point<Pixels>,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<usize> {
+            None
+        }
+    }
+    impl Render for CustomElement {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.clone()
+        }
     }
 
     #[crate::test]
     fn test_input_handler_pending(cx: &mut TestAppContext) {
-        #[derive(Clone)]
-        struct CustomElement {
-            focus_handle: FocusHandle,
-            text: Rc<RefCell<String>>,
-        }
-        impl CustomElement {
-            fn new(cx: &mut Context<Self>) -> Self {
-                Self {
-                    focus_handle: cx.focus_handle(),
-                    text: Rc::default(),
-                }
-            }
-        }
-        impl Element for CustomElement {
-            type RequestLayoutState = ();
-
-            type PrepaintState = ();
-
-            fn id(&self) -> Option<ElementId> {
-                Some("custom".into())
-            }
-            fn source_location(&self) -> Option<&'static panic::Location<'static>> {
-                None
-            }
-            fn request_layout(
-                &mut self,
-                _: Option<&GlobalElementId>,
-                _: Option<&InspectorElementId>,
-                window: &mut Window,
-                cx: &mut App,
-            ) -> (LayoutId, Self::RequestLayoutState) {
-                (window.request_layout(Style::default(), [], cx), ())
-            }
-            fn prepaint(
-                &mut self,
-                _: Option<&GlobalElementId>,
-                _: Option<&InspectorElementId>,
-                _: Bounds<Pixels>,
-                _: &mut Self::RequestLayoutState,
-                window: &mut Window,
-                cx: &mut App,
-            ) -> Self::PrepaintState {
-                window.set_focus_handle(&self.focus_handle, cx);
-            }
-            fn paint(
-                &mut self,
-                _: Option<&GlobalElementId>,
-                _: Option<&InspectorElementId>,
-                _: Bounds<Pixels>,
-                _: &mut Self::RequestLayoutState,
-                _: &mut Self::PrepaintState,
-                window: &mut Window,
-                cx: &mut App,
-            ) {
-                let mut key_context = KeyContext::default();
-                key_context.add("Terminal");
-                window.set_key_context(key_context);
-                window.handle_input(&self.focus_handle, self.clone(), cx);
-                window.on_action(std::any::TypeId::of::<TestAction>(), 0, |_, _, _, _| {});
-            }
-        }
-        impl IntoElement for CustomElement {
-            type Element = Self;
-
-            fn into_element(self) -> Self::Element {
-                self
-            }
-        }
-
-        impl InputHandler for CustomElement {
-            fn selected_text_range(
-                &mut self,
-                _: bool,
-                _: &mut Window,
-                _: &mut App,
-            ) -> Option<UTF16Selection> {
-                None
-            }
-
-            fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
-                None
-            }
-
-            fn text_for_range(
-                &mut self,
-                _: Range<usize>,
-                _: &mut Option<Range<usize>>,
-                _: &mut Window,
-                _: &mut App,
-            ) -> Option<String> {
-                None
-            }
-
-            fn replace_text_in_range(
-                &mut self,
-                replacement_range: Option<Range<usize>>,
-                text: &str,
-                _: &mut Window,
-                _: &mut App,
-            ) {
-                if replacement_range.is_some() {
-                    unimplemented!()
-                }
-                self.text.borrow_mut().push_str(text)
-            }
-
-            fn replace_and_mark_text_in_range(
-                &mut self,
-                replacement_range: Option<Range<usize>>,
-                new_text: &str,
-                _: Option<Range<usize>>,
-                _: &mut Window,
-                _: &mut App,
-            ) {
-                if replacement_range.is_some() {
-                    unimplemented!()
-                }
-                self.text.borrow_mut().push_str(new_text)
-            }
-
-            fn unmark_text(&mut self, _: &mut Window, _: &mut App) {}
-
-            fn bounds_for_range(
-                &mut self,
-                _: Range<usize>,
-                _: &mut Window,
-                _: &mut App,
-            ) -> Option<Bounds<Pixels>> {
-                None
-            }
-
-            fn character_index_for_point(
-                &mut self,
-                _: Point<Pixels>,
-                _: &mut Window,
-                _: &mut App,
-            ) -> Option<usize> {
-                None
-            }
-        }
-        impl Render for CustomElement {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                self.clone()
-            }
-        }
-
         cx.update(|cx| {
             cx.bind_keys([KeyBinding::new("ctrl-b", TestAction, Some("Terminal"))]);
             cx.bind_keys([KeyBinding::new("ctrl-b h", TestAction, Some("Terminal"))]);
@@ -976,6 +895,450 @@ mod tests {
         });
         cx.simulate_keystrokes("ctrl-b [");
         test.update(cx, |test, _| assert_eq!(test.text.borrow().as_str(), "["))
+    }
+
+    crate::actions!(dispatch_regression, [Chord, Fallback, Direct]);
+
+    fn send_key(cx: &mut VisualTestContext, stroke: &str, text: Option<&str>, is_held: bool) {
+        let mut keystroke = Keystroke::parse(stroke).unwrap();
+        keystroke.key_char = text.map(str::to_owned);
+        cx.update(|window, cx| {
+            let result = window.dispatch_event(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke,
+                    is_held,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            if result.propagate
+                && let Some(text) = text
+                && let Some(mut input_handler) = window.platform_window.take_input_handler()
+            {
+                input_handler.dispatch_input(text, window, cx);
+                window.platform_window.set_input_handler(input_handler);
+            }
+        });
+        cx.run_until_parked();
+    }
+
+    #[crate::test]
+    fn key_dispatch_preserves_repeat_and_nested_origin(cx: &mut TestAppContext) {
+        struct ActionView {
+            focus: FocusHandle,
+            trace: Rc<RefCell<Vec<(&'static str, ActionOrigin)>>>,
+        }
+
+        impl Render for ActionView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let focus = self.focus.clone();
+                let trace = self.trace.clone();
+                div()
+                    .track_focus(&self.focus)
+                    .on_action(move |_: &Chord, window, cx| {
+                        trace.borrow_mut().push(("chord", cx.action_origin()));
+                        focus.dispatch_action(&Direct, window, cx);
+                        trace.borrow_mut().push(("outer", cx.action_origin()));
+                    })
+                    .on_key_down({
+                        let trace = self.trace.clone();
+                        move |event, _, _| {
+                            if event.keystroke.key == "o" {
+                                trace.borrow_mut().push((
+                                    "raw",
+                                    ActionOrigin::Keyboard {
+                                        is_held: event.is_held,
+                                    },
+                                ));
+                            }
+                        }
+                    })
+            }
+        }
+
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let (input, cx) = cx.add_window_view(|_, cx| ActionView {
+            focus: cx.focus_handle(),
+            trace: trace.clone(),
+        });
+        let focus = input.update(cx, |input, _| input.focus.clone());
+        let _subscriptions = cx.update(|window, cx| {
+            cx.bind_keys([
+                KeyBinding::new("ctrl-k", Fallback, None),
+                KeyBinding::new("ctrl-k ctrl-s", Chord, None),
+                KeyBinding::new("ctrl-o a", Chord, None),
+            ]);
+            window.focus(&focus, cx);
+            window.activate_window();
+
+            cx.on_action({
+                let trace = trace.clone();
+                move |_: &Direct, cx| {
+                    trace.borrow_mut().push(("direct", cx.action_origin()));
+                    cx.propagate();
+                }
+            });
+            cx.on_action({
+                let trace = trace.clone();
+                move |_: &Fallback, cx| trace.borrow_mut().push(("fallback", cx.action_origin()))
+            });
+            let intercepted = {
+                let trace = trace.clone();
+                cx.intercept_keystrokes(move |event, _, _| {
+                    trace.borrow_mut().push((
+                        "intercept",
+                        ActionOrigin::Keyboard {
+                            is_held: event.is_held,
+                        },
+                    ));
+                })
+            };
+            let observed = {
+                let trace = trace.clone();
+                cx.observe_keystrokes(move |event, _, _| {
+                    if event.action.is_some() {
+                        trace.borrow_mut().push((
+                            "observed",
+                            ActionOrigin::Keyboard {
+                                is_held: event.is_held,
+                            },
+                        ));
+                    }
+                })
+            };
+            (intercepted, observed)
+        });
+        cx.run_until_parked();
+
+        let fresh = ActionOrigin::Keyboard { is_held: false };
+        let held = ActionOrigin::Keyboard { is_held: true };
+        send_key(cx, "ctrl-k", None, false);
+        send_key(cx, "ctrl-s", None, true);
+        assert_eq!(
+            trace.take(),
+            [
+                ("intercept", fresh),
+                ("intercept", held),
+                ("chord", held),
+                ("direct", ActionOrigin::Programmatic),
+                ("outer", held),
+                ("observed", held),
+            ]
+        );
+
+        send_key(cx, "ctrl-k", None, true);
+        send_key(cx, "x", Some("x"), false);
+        assert_eq!(
+            trace.take(),
+            [
+                ("intercept", held),
+                ("intercept", fresh),
+                ("fallback", held),
+                ("observed", held)
+            ]
+        );
+
+        send_key(cx, "ctrl-k", None, true);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(
+            trace.take(),
+            [("intercept", held), ("fallback", held), ("observed", held)]
+        );
+
+        send_key(cx, "ctrl-o", None, true);
+        send_key(cx, "x", None, false);
+        assert_eq!(
+            trace.take(),
+            [("intercept", held), ("intercept", fresh), ("raw", held)]
+        );
+
+        cx.dispatch_action(Direct);
+        cx.dispatch_action(Direct);
+        assert_eq!(
+            trace.take(),
+            [
+                ("direct", ActionOrigin::Programmatic),
+                ("direct", ActionOrigin::Programmatic)
+            ]
+        );
+    }
+
+    #[crate::test]
+    fn key_dispatch_filters_pending_and_replayed_candidates(cx: &mut TestAppContext) {
+        let (input, cx) = cx.add_window_view(|_, cx| CustomElement::new(cx));
+        let focus = input.update(cx, |input, _| input.focus_handle.clone());
+        let allow_fallback = Rc::new(Cell::new(true));
+        let allow_chord = Rc::new(Cell::new(false));
+        let invocations = Rc::new(Cell::new(0));
+        cx.update(|window, cx| {
+            cx.bind_keys([
+                KeyBinding::new("ctrl-k", Fallback, None),
+                KeyBinding::new("ctrl-k ctrl-s", Chord, None),
+                KeyBinding::new("a b", Chord, None),
+                KeyBinding::new("ctrl-alt-e b", Chord, None),
+            ]);
+            cx.on_action({
+                let invocations = invocations.clone();
+                move |_: &Fallback, _| invocations.set(invocations.get() + 1)
+            });
+            cx.on_action(|_: &Chord, _| panic!("ineligible chord was invoked"));
+            window.focus(&focus, cx);
+            window.activate_window();
+            window.set_key_binding_filter(
+                {
+                    let allow_fallback = allow_fallback.clone();
+                    let allow_chord = allow_chord.clone();
+                    move |binding, events, _, state, _, _| {
+                        if state.accepts_text_input
+                            && (state.is_composing
+                                || events
+                                    .iter()
+                                    .any(|event| event.keystroke.key_char.is_some()))
+                        {
+                            return false;
+                        }
+                        if binding.action().partial_eq(&Fallback) {
+                            allow_fallback.get()
+                        } else {
+                            allow_chord.get()
+                        }
+                    }
+                },
+                cx,
+            );
+        });
+
+        send_key(cx, "ctrl-k", None, false);
+        assert_eq!(invocations.get(), 1);
+        assert!(!cx.update(|window, _| window.has_pending_keystrokes()));
+
+        allow_chord.set(true);
+        for (stroke, text) in [("a", "a"), ("ctrl-alt-e", "€")] {
+            send_key(cx, stroke, Some(text), false);
+            assert!(!cx.update(|window, _| window.has_pending_keystrokes()));
+        }
+        input.update(cx, |input, _| assert_eq!(*input.text.borrow(), "a€"));
+
+        send_key(cx, "ctrl-k", None, false);
+        assert!(cx.update(|window, _| window.has_pending_keystrokes()));
+        allow_fallback.set(false);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(invocations.get(), 1);
+        assert!(!cx.update(|window, _| window.has_pending_keystrokes()));
+
+        allow_fallback.set(true);
+        send_key(cx, "ctrl-k", None, false);
+        allow_fallback.set(false);
+        send_key(cx, "x", None, false);
+        assert_eq!(invocations.get(), 1);
+
+        cx.update(|window, cx| {
+            window.clear_key_binding_filter(cx);
+            let mut keystroke = Keystroke::parse("a").unwrap();
+            keystroke.key_char = Some("a".to_owned());
+            let result = window.dispatch_event(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke,
+                    is_held: false,
+                    prefer_character_input: true,
+                }),
+                cx,
+            );
+            assert!(result.propagate);
+            assert!(!window.has_pending_keystrokes());
+        });
+    }
+
+    #[crate::test]
+    fn key_dispatch_rechecks_remaining_strokes_after_replay(cx: &mut TestAppContext) {
+        let (input, cx) = cx.add_window_view(|_, cx| CustomElement::new(cx));
+        let focus = input.update(cx, |input, _| input.focus_handle.clone());
+        let allow = Rc::new(Cell::new(true));
+        cx.update(|window, cx| {
+            window.focus(&focus, cx);
+            window.activate_window();
+            cx.bind_keys([
+                KeyBinding::new("ctrl-k", Fallback, None),
+                KeyBinding::new("ctrl-k ctrl-l", Chord, None),
+                KeyBinding::new("x y", Direct, None),
+            ]);
+            cx.on_action({
+                let allow = allow.clone();
+                move |_: &Fallback, _| allow.set(false)
+            });
+            cx.on_action(|_: &Direct, _| panic!("replay used stale eligibility"));
+            window.set_key_binding_filter(
+                {
+                    let allow = allow.clone();
+                    move |binding, _, _, _, _, _| !binding.action().partial_eq(&Direct) || allow.get()
+                },
+                cx,
+            );
+        });
+
+        send_key(cx, "ctrl-k", None, false);
+        assert!(cx.update(|window, _| window.has_pending_keystrokes()));
+        send_key(cx, "x", Some("x"), false);
+        assert!(!allow.get());
+        assert!(!cx.update(|window, _| window.has_pending_keystrokes()));
+        input.update(cx, |input, _| assert_eq!(*input.text.borrow(), "x"));
+
+        cx.update(|_, cx| {
+            cx.bind_keys([
+                KeyBinding::new("ctrl-k x z", Chord, None),
+                KeyBinding::new("x", Direct, None),
+            ]);
+        });
+        allow.set(true);
+        send_key(cx, "ctrl-k", None, false);
+        send_key(cx, "x", Some("x"), false);
+        assert!(cx.update(|window, _| window.has_pending_keystrokes()));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(!allow.get());
+        assert!(!cx.update(|window, _| window.has_pending_keystrokes()));
+        input.update(cx, |input, _| assert_eq!(*input.text.borrow(), "xx"));
+    }
+
+    #[crate::test]
+    fn key_dispatch_keeps_nested_keyboard_propagation_independent(cx: &mut TestAppContext) {
+        struct NestedInputView {
+            focus: FocusHandle,
+            handled: Rc<Cell<bool>>,
+        }
+
+        impl Render for NestedInputView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let handled = self.handled.clone();
+                div()
+                    .track_focus(&self.focus)
+                    .on_action(|_: &Chord, window, cx| {
+                        let outer_origin = cx.action_origin();
+                        assert_eq!(outer_origin, ActionOrigin::Keyboard { is_held: false });
+                        cx.propagate();
+                        let result = window.dispatch_event(
+                            PlatformInput::KeyDown(KeyDownEvent {
+                                keystroke: Keystroke::parse("x").unwrap(),
+                                is_held: true,
+                                prefer_character_input: false,
+                            }),
+                            cx,
+                        );
+                        assert!(!result.propagate);
+                        assert!(result.default_prevented);
+                        assert_eq!(cx.action_origin(), outer_origin);
+                    })
+                    .on_action(move |_: &Direct, window, cx| {
+                        assert_eq!(cx.action_origin(), ActionOrigin::Keyboard { is_held: true });
+                        window.prevent_default();
+                        handled.set(true);
+                    })
+            }
+        }
+
+        let handled = Rc::new(Cell::new(false));
+        let (view, cx) = cx.add_window_view(|_, cx| NestedInputView {
+            focus: cx.focus_handle(),
+            handled: handled.clone(),
+        });
+        let focus = view.update(cx, |view, _| view.focus.clone());
+        cx.update(|window, cx| {
+            window.focus(&focus, cx);
+            window.activate_window();
+            cx.bind_keys([
+                KeyBinding::new("ctrl-k", Chord, None),
+                KeyBinding::new("x", Direct, None),
+            ]);
+            let result = window.dispatch_event(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: Keystroke::parse("ctrl-k").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            assert!(result.propagate);
+            assert!(!result.default_prevented);
+            assert!(handled.get());
+        });
+    }
+
+    #[crate::test]
+    fn key_dispatch_discards_stale_input_on_same_focus_transitions(cx: &mut TestAppContext) {
+        let (input, cx) = cx.add_window_view(|_, cx| CustomElement::new(cx));
+        let focus = input.update(cx, |input, _| input.focus_handle.clone());
+        let invocations = Rc::new(Cell::new(0));
+        let modal = Rc::new(Cell::new(false));
+        cx.update(|window, cx| {
+            cx.bind_keys([
+                KeyBinding::new("ctrl-k", Fallback, None),
+                KeyBinding::new("ctrl-k ctrl-s", Chord, None),
+            ]);
+            cx.on_action({
+                let invocations = invocations.clone();
+                move |_: &Chord, _| invocations.set(invocations.get() + 1)
+            });
+            cx.on_action(|_: &Fallback, _| panic!("cancelled input was replayed"));
+            window.focus(&focus, cx);
+            window.activate_window();
+            window.set_key_binding_filter(
+                {
+                    let modal = modal.clone();
+                    move |_, _, _, state, _, _| !modal.get() && !state.is_composing
+                },
+                cx,
+            );
+        });
+
+        send_key(cx, "ctrl-k", None, false);
+        assert!(cx.update(|window, _| window.has_pending_keystrokes()));
+        cx.update(|window, cx| {
+            modal.set(true);
+            window.invalidate_pending_key_input(cx);
+            modal.set(false);
+            window.invalidate_pending_key_input(cx);
+            assert!(focus.is_focused(window));
+        });
+        send_key(cx, "ctrl-s", None, false);
+        assert_eq!(invocations.get(), 0);
+
+        send_key(cx, "ctrl-k", None, false);
+        assert!(cx.update(|window, _| window.has_pending_keystrokes()));
+        // Call the same platform input wrapper as the native IME, outside an App update.
+        let mut handler =
+            cx.update(|window, _| window.platform_window.take_input_handler().unwrap());
+        handler.replace_and_mark_text_in_range(None, "é", Some(1..1));
+        cx.update(|window, _| window.platform_window.set_input_handler(handler));
+        assert!(!cx.update(|window, _| window.has_pending_keystrokes()));
+        send_key(cx, "ctrl-k", None, false);
+        assert!(!cx.update(|window, _| window.has_pending_keystrokes()));
+
+        let mut handler =
+            cx.update(|window, _| window.platform_window.take_input_handler().unwrap());
+        handler.unmark_text();
+        cx.update(|window, _| window.platform_window.set_input_handler(handler));
+        send_key(cx, "ctrl-s", None, false);
+        assert_eq!(invocations.get(), 0);
+
+        send_key(cx, "ctrl-k", None, false);
+        let mut handler =
+            cx.update(|window, _| window.platform_window.take_input_handler().unwrap());
+        handler.commit_text("é");
+        cx.update(|window, _| window.platform_window.set_input_handler(handler));
+        assert!(!cx.update(|window, _| window.has_pending_keystrokes()));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        input.update(cx, |input, _| assert_eq!(*input.text.borrow(), "é"));
+
+        send_key(cx, "ctrl-k", None, false);
+        send_key(cx, "ctrl-s", None, false);
+        assert_eq!(invocations.get(), 1);
     }
 }
 
