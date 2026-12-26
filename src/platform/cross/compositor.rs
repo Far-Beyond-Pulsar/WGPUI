@@ -411,6 +411,20 @@ impl Compositor {
         }
     }
 
+    /// Whether `key`'s window shows the desktop through it
+    /// ([`WgpuRenderer::set_transparent`]).
+    #[cfg(target_os = "windows")]
+    pub(crate) fn set_transparent(&self, key: WindowKey, transparent: bool) {
+        match self {
+            Self::Inline(_) => {
+                self.with_target(key, |target| {
+                    target.renderer_mut().set_transparent(transparent);
+                });
+            }
+            Self::Threaded(threaded) => threaded.set_transparent(key, transparent),
+        }
+    }
+
     /// Whether the renderer's last frame did not complete or its swapchain
     /// changed, so the next draw cannot trust cached views. The threaded
     /// driver keeps an undrawn packet instead of dropping it, so it never
