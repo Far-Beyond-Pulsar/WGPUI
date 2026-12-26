@@ -2431,19 +2431,12 @@ impl WgpuRenderer {
 
     #[cfg(target_os = "macos")]
     fn sync_live_resize_presentation(&self, surface: &wgpu::Surface<'_>) {
-        use objc2_app_kit::NSView;
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
         let Some(window) = &self.window else {
             return;
         };
-        let Ok(RawWindowHandle::AppKit(handle)) = window.window_handle().map(|handle| handle.as_raw())
-        else {
+        let Some(resizing) = super::resize_detector::in_live_resize(window) else {
             return;
         };
-        // SAFETY: AppKit window handles are available only on the main thread.
-        // The retained window owns this view throughout the query.
-        let resizing = unsafe { handle.ns_view.cast::<NSView>().as_ref().inLiveResize() };
         // SAFETY: Only the live layer's presentation policy is changed under its lock.
         if let Some(metal) = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() } {
             let layer = metal.render_layer().lock();

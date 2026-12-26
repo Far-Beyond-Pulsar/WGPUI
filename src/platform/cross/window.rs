@@ -700,7 +700,15 @@ impl PlatformWindow for CrossWindow {
     }
 
     fn is_resizing(&self) -> bool {
-        self.0.state.resize_detector.is_resizing()
+        let detector = &self.0.state.resize_detector;
+        #[cfg(target_os = "macos")]
+        {
+            detector.is_resizing_with(|| {
+                super::resize_detector::in_live_resize(self.window()).unwrap_or(false)
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        detector.is_resizing()
     }
 
     fn set_title(&mut self, title: &str) {
