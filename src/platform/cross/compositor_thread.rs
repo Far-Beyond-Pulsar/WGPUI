@@ -87,6 +87,9 @@ enum Command {
     Add(WindowKey, Box<WgpuRenderer>),
     /// Drop a window's renderer and swapchain, then acknowledge.
     Remove(WindowKey, mpsc::SyncSender<()>),
+    /// Change a window's composite alpha mode before this pass's drawing.
+    #[cfg(target_os = "windows")]
+    SetTransparent(WindowKey, bool),
     /// Run after this pass's drawing (queries, test flushes).
     Run(WindowKey, Job),
 }
@@ -333,6 +336,23 @@ impl ThreadedCompositor {
         self.shared.surface_frame(key);
     }
 
+    /// [`WgpuRenderer::set_transparent`] on the compositor thread, which then
+    /// draws the frame it holds again.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn set_transparent(&self, key: WindowKey, transparent: bool) {
+        let mut inbox = self.shared.inbox.lock();
+        if let Some(slot) = inbox.slots.get_mut(&key)
+            && slot.has_target
+        {
+            slot.surface_frame = true;
+            inbox
+                .commands
+                .push_back(Command::SetTransparent(key, transparent));
+            drop(inbox);
+            self.shared.work.notify_one();
+        }
+    }
+
     /// Wakes the compositor for a new frame of an external surface of `key`'s
     /// window. Holds only the shared inbox, not this handle, so a surface
     /// outliving the platform does not keep the thread alive.
@@ -541,6 +561,12 @@ impl Worker {
                         self.release(target);
                     }
                     let _ = acknowledge.send(());
+                }
+                #[cfg(target_os = "windows")]
+                Command::SetTransparent(key, transparent) => {
+                    if let Some(target) = self.targets.get_mut(&key) {
+                        target.inner.renderer_mut().set_transparent(transparent);
+                    }
                 }
                 Command::Run(key, job) => runs.push((key, job)),
             }

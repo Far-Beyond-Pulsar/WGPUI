@@ -1767,6 +1767,10 @@ pub struct WgpuRenderer {
     needs_full_redraw: bool,
     headless_target: Option<wgpu::Texture>,
     surface_configuration: wgpu::SurfaceConfiguration,
+    /// Whether the pipelines and shaders write premultiplied colour. Fixed when
+    /// they are built; the swapchain's composite alpha mode is chosen on its own
+    /// ([`Self::set_transparent`]).
+    premultiplied_output: bool,
     /// The present mode chosen at startup (vsync `Fifo` unless overridden by env).
     default_present_mode: wgpu::PresentMode,
     /// Best non-vsync mode this surface supports, used while the frame-rate cap is
@@ -1855,6 +1859,25 @@ struct PendingFrameCapture {
     completion: futures::channel::oneshot::Sender<crate::platform::ElementCapture>,
 }
 
+/// The swapchain's composite alpha mode for a window on Windows, out of the
+/// modes the surface offers (never empty).
+#[cfg(any(target_os = "windows", test))]
+fn composite_alpha_mode(
+    transparent: bool,
+    supported: &[wgpu::CompositeAlphaMode],
+) -> wgpu::CompositeAlphaMode {
+    let wanted = if transparent {
+        wgpu::CompositeAlphaMode::PreMultiplied
+    } else {
+        wgpu::CompositeAlphaMode::Opaque
+    };
+    if supported.contains(&wanted) {
+        wanted
+    } else {
+        supported[0]
+    }
+}
+
 impl WgpuRenderer {
     /// A renderer for `window` whose swapchain is made but not configured
     /// yet ([`Self::configure_surface`]).
@@ -1940,6 +1963,12 @@ impl WgpuRenderer {
             uncapped_present_mode,
         );
         renderer.window = Some(window);
+        // Every window starts opaque; [`Self::set_transparent`] says otherwise.
+        #[cfg(target_os = "windows")]
+        {
+            renderer.surface_configuration.alpha_mode =
+                composite_alpha_mode(false, &surface_capabilities.alpha_modes);
+        }
         renderer.surface_health.require_configure();
         Ok(renderer)
     }
@@ -2329,6 +2358,7 @@ impl WgpuRenderer {
         );
 
         Self {
+            premultiplied_output: alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
             context,
             surface,
             window: None,
@@ -3330,10 +3360,7 @@ impl WgpuRenderer {
                     self.surface_configuration.width as f32,
                     self.surface_configuration.height as f32,
                 ],
-                premultimated_alpha: match self.surface_configuration.alpha_mode {
-                    wgpu::CompositeAlphaMode::PreMultiplied => 1,
-                    _ => 0,
-                },
+                premultimated_alpha: self.premultiplied_output as u32,
                 pad: 0,
             };
 
@@ -3863,10 +3890,7 @@ impl WgpuRenderer {
                             ];
                             let bake_globals = GlobalParams {
                                 viewport_size: bake_viewport_size,
-                                premultimated_alpha: match self.surface_configuration.alpha_mode {
-                                    wgpu::CompositeAlphaMode::PreMultiplied => 1,
-                                    _ => 0,
-                                },
+                                premultimated_alpha: self.premultiplied_output as u32,
                                 pad: 0,
                             };
                             let bake_globals_buffer = self.context.device.create_buffer_init(
@@ -4888,20 +4912,28 @@ impl WgpuRenderer {
         }
     }
 
-    pub fn update_transparency(&mut self, transparent: bool) {
-        self.surface_configuration.alpha_mode = if transparent {
-            wgpu::CompositeAlphaMode::PreMultiplied
-        } else {
-            #[cfg(target_os = "linux")]
-            {
-                wgpu::CompositeAlphaMode::Inherit
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                wgpu::CompositeAlphaMode::Opaque
-            }
+    /// Whether the desktop behind the window shows through pixels with alpha
+    /// below one. Reconfigures the swapchain only when the answer changes.
+    ///
+    /// An opaque window must not have a premultiplied swapchain on Windows:
+    /// while it is resized, the area its last frame does not cover (on some
+    /// drivers the whole window) is composited as see-through until the next
+    /// present.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn set_transparent(&mut self, transparent: bool) {
+        let Some(surface) = self.surface.as_ref() else {
+            return;
         };
-        self.reconfigure_surface();
+        let supported = surface.get_capabilities(&self.context.adapter).alpha_modes;
+        if supported.is_empty() {
+            return;
+        }
+        let alpha_mode = composite_alpha_mode(transparent, &supported);
+        if alpha_mode != self.surface_configuration.alpha_mode {
+            self.surface_configuration.alpha_mode = alpha_mode;
+            self.needs_full_redraw = true;
+            self.reconfigure_surface();
+        }
     }
 
     pub fn viewport_size(&self) -> geometry::Size<DevicePixels> {
@@ -5276,5 +5308,19 @@ mod copy_extent_bounds_tests {
         assert_eq!(common_copy_extent(0, 0, full, full), extent(0, 0));
         assert_eq!(common_copy_extent(0, 900, full, full), extent(0, 900));
         assert_eq!(common_copy_extent(1600, 0, full, full), extent(1600, 0));
+    }
+}
+
+#[cfg(test)]
+mod composite_alpha_tests {
+    use super::composite_alpha_mode;
+    use wgpu::CompositeAlphaMode::{Opaque, PreMultiplied};
+
+    #[test]
+    fn an_opaque_window_gets_an_opaque_swapchain() {
+        assert_eq!(composite_alpha_mode(false, &[Opaque, PreMultiplied]), Opaque);
+        assert_eq!(composite_alpha_mode(true, &[Opaque, PreMultiplied]), PreMultiplied);
+        assert_eq!(composite_alpha_mode(true, &[Opaque]), Opaque);
+        assert_eq!(composite_alpha_mode(false, &[PreMultiplied]), PreMultiplied);
     }
 }

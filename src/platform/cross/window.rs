@@ -77,6 +77,10 @@ pub(crate) struct CrossWindowState {
     /// Last time `about_to_wait` asked this window to redraw; `None` means
     /// never. It bounds how often a window that keeps wanting frames is asked.
     pub(crate) last_redraw_requested_at: Cell<Option<crate::time_ext::Instant>>,
+    /// The window's background appearance lets the desktop show through.
+    /// Kept for renderers made later (a lost device or swapchain).
+    #[cfg(target_os = "windows")]
+    pub(crate) transparent: Cell<bool>,
     /// IME state is tracked as a composition lifecycle, not inferred from
     /// nearby keyboard events or an event-count window.
     pub(crate) ime_composition: Cell<ImeCompositionState>,
@@ -492,6 +496,10 @@ impl CrossWindow {
     /// dropping any it had first.
     pub(crate) fn set_renderer(&self, renderer: WgpuRenderer) {
         self.0.compositor.set_renderer(self.0.compositor_key, renderer);
+        #[cfg(target_os = "windows")]
+        if self.0.state.transparent.get() {
+            self.0.compositor.set_transparent(self.0.compositor_key, true);
+        }
     }
 
     /// Run `f` on this window's compositor target; `None` while it has none.
@@ -774,6 +782,18 @@ impl PlatformWindow for CrossWindow {
     }
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
+        #[cfg(target_os = "windows")]
+        {
+            let transparent = background_appearance != WindowBackgroundAppearance::Opaque;
+            if self.0.state.transparent.replace(transparent) != transparent {
+                self.0
+                    .compositor
+                    .set_transparent(self.0.compositor_key, transparent);
+                self.0.force_next_draw.set(true);
+                self.window().request_redraw();
+            }
+        }
+
         let window = self.window();
 
         match background_appearance {
