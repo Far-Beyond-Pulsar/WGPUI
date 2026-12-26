@@ -13,20 +13,19 @@ use crate::util::{ResultExt, measure};
 use crate::arena::RawArena;
 use crate::shared_runtime::{self, ThreadAmbient};
 use crate::{
-    Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
-    AsyncWindowContext, AvailableSpace, BackdropFilter, Background, BorderStyle, Bounds, BoxShadow,
-    Capslock, Context, Corners, CursorStyle, Decorations, DevicePixels, DispatchActionListener,
-    DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, ElementGeometry, Entity, EntityId,
-    EventEmitter, FileDropEvent, Filter, FilterBoundary, FontId,
-    FrameCaptureRequest, Global, GlobalElementId, GlyphId,
-    GpuSpecs, Hsla, InputHandler, InstanceKey, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
-    KeyUpEvent, Keystroke, KeystrokeEvent, LayerId, LayerKey, LayerPolicy, LayerTransform,
-    LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
-    MouseDownEvent, MouseEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Path, Pixels,
-    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, ReconcileKey, Render,
-    RenderGlyphParams,
-    RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+    Action, ActionOrigin, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext,
+    Arena, Asset, AsyncWindowContext, AvailableSpace, BackdropFilter, Background, BorderStyle,
+    Bounds, BoxShadow, Capslock, Context, Corners, CursorStyle, Decorations, DevicePixels,
+    DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect,
+    ElementGeometry, Entity, EntityId, EventEmitter, FileDropEvent, Filter, FilterBoundary, FontId,
+    FrameCaptureRequest, Global, GlobalElementId, GlyphId, GpuSpecs, Hsla, InputHandler,
+    InstanceKey, IsZero, KeyBinding, KeyBindingId, KeyContext, KeyDownEvent, KeyEvent, KeyUpEvent, Keystroke,
+    KeystrokeEvent, LayerId, LayerKey, LayerPolicy, LayerTransform, LayoutId, LineLayoutIndex,
+    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseDownEvent, MouseEvent,
+    MouseExitEvent, MouseMoveEvent, MouseUpEvent, Path, Pixels, PlatformAtlas, PlatformDisplay,
+    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
+    PromptButton, PromptLevel, Quad, ReconcileKey, Render, RenderGlyphParams, RenderImage,
+    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
     SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, ScrollWheelEvent, Shadow,
     SharedString, Size, StrikethroughStyle, Style, SubscriberSet, Subscription, SystemWindowTab,
     SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task, TextColor, TextStyle,
@@ -1225,7 +1224,7 @@ impl FocusHandle {
             .dispatch_tree
             .focusable_node_id(self.id)
         {
-            window.dispatch_action_on_node(node_id, action, cx)
+            window.dispatch_action_on_node(node_id, action, ActionOrigin::Programmatic, None, cx);
         }
     }
 }
@@ -2108,6 +2107,8 @@ pub struct Window {
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
     pending_input: Option<PendingInput>,
+    pending_key_input_generation: u64,
+    key_binding_filter: Option<Box<KeyBindingFilter>>,
     pending_modifier: ModifierState,
     pub(crate) pending_input_observers: SubscriberSet<(), AnyObserver>,
     prompt: Option<RenderablePromptHandle>,
@@ -2136,8 +2137,21 @@ pub(crate) enum DrawPhase {
     Focus,
 }
 
+/// The focused platform input handler's state when checking a candidate key binding.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct KeyInputState {
+    /// Whether the focused input handler accepts text.
+    pub accepts_text_input: bool,
+    /// Whether the focused input handler has marked composition text.
+    pub is_composing: bool,
+}
+
+type KeyBindingFilter =
+    dyn Fn(&KeyBinding, &[KeyDownEvent], &[KeyContext], KeyInputState, &Window, &App) -> bool;
+
 #[derive(Default, Debug)]
 struct PendingInput {
+    events: SmallVec<[KeyDownEvent; 1]>,
     keystrokes: SmallVec<[Keystroke; 1]>,
     focus: Option<FocusId>,
     timer: Option<Task<()>>,
@@ -2489,6 +2503,9 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, cx| {
                         window.active.set(active);
+                        if !active {
+                            window.invalidate_pending_key_input(cx);
+                        }
                         window.modifiers = window.platform_window.modifiers();
                         window.capslock = window.platform_window.capslock();
                         window
@@ -2701,6 +2718,8 @@ impl Window {
             focus: None,
             focus_enabled: true,
             pending_input: None,
+            pending_key_input_generation: 0,
+            key_binding_filter: None,
             pending_modifier: ModifierState::default(),
             pending_input_observers: SubscriberSet::new(),
             prompt: None,
@@ -3059,18 +3078,7 @@ impl Window {
         }
 
         let previous = self.focus.replace(handle.id);
-        self.clear_pending_keystrokes();
-
-        // Avoid re-entrant entity updates by deferring observer notifications to the end of the
-        // current effect cycle, and only for this window.
-        let window_handle = self.handle;
-        cx.defer(move |cx| {
-            window_handle
-                .update(cx, |_, window, cx| {
-                    window.pending_input_changed(cx);
-                })
-                .ok();
-        });
+        self.invalidate_pending_key_input(cx);
 
         self.invalidate_focus_change(previous, handle.id, cx);
     }
@@ -3107,6 +3115,7 @@ impl Window {
         }
 
         self.focus = None;
+        self.clear_pending_keystrokes();
         self.refresh();
     }
 
@@ -3225,7 +3234,13 @@ impl Window {
             window
                 .update(cx, |_, window, cx| {
                     let node_id = window.focus_node_id_in_rendered_frame(focus_id);
-                    window.dispatch_action_on_node(node_id, action.as_ref(), cx);
+                    window.dispatch_action_on_node(
+                        node_id,
+                        action.as_ref(),
+                        ActionOrigin::Programmatic,
+                        None,
+                        cx,
+                    );
                 })
                 .log_err();
         })
@@ -3247,6 +3262,7 @@ impl Window {
             (callback)(
                 &KeystrokeEvent {
                     keystroke: key_down_event.keystroke.clone(),
+                    is_held: key_down_event.is_held,
                     action: action.as_ref().map(|action| action.boxed_clone()),
                     context_stack: context_stack.clone(),
                 },
@@ -3273,6 +3289,7 @@ impl Window {
                 (callback)(
                     &KeystrokeEvent {
                         keystroke: key_down_event.keystroke.clone(),
+                        is_held: key_down_event.is_held,
                         action: None,
                         context_stack: context_stack.clone(),
                     },
@@ -8128,6 +8145,9 @@ impl Window {
             _ => self.last_input_modality,
         };
 
+        let outer_flags = cx
+            .is_dispatching_action()
+            .then_some((cx.propagate_event, self.default_prevented));
         // Handlers may set this to false by calling `stop_propagation`.
         cx.propagate_event = true;
         // Handlers may set this to true by calling `prevent_default`.
@@ -8297,10 +8317,15 @@ impl Window {
             self.dispatch_key_event(any_key_event, cx);
         }
 
-        DispatchEventResult {
+        let result = DispatchEventResult {
             propagate: cx.propagate_event,
             default_prevented: self.default_prevented,
+        };
+        if let Some((propagate, default_prevented)) = outer_flags {
+            cx.propagate_event = propagate;
+            self.default_prevented = default_prevented;
         }
+        result
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, discriminator: u64, cx: &mut App) {
@@ -8439,7 +8464,7 @@ impl Window {
         }
     }
 
-    fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {
+    fn ensure_key_dispatch_tree_current(&mut self, cx: &mut App) {
         // The forced draw exists so key handling sees an up-to-date dispatch
         // tree. A display-only dirty state (a new external-surface texture, the
         // Helio viewport's per-frame request) changes no tree, so there is
@@ -8452,11 +8477,14 @@ impl Window {
             wgpui_scope!("wgpui: dispatch_key_event forced draw (window dirty)");
             self.draw(cx).clear();
         }
+    }
 
+    fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {
+        self.ensure_key_dispatch_tree_current(cx);
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
 
-        let mut keystroke: Option<Keystroke> = None;
+        let mut key_down: Option<KeyDownEvent> = None;
 
         if let Some(event) = event.downcast_ref::<ModifiersChangedEvent>() {
             if event.modifiers.number_of_modifiers() == 0
@@ -8472,10 +8500,14 @@ impl Window {
                     _ => None,
                 };
                 if let Some(key) = key {
-                    keystroke = Some(Keystroke {
-                        key: key.to_string(),
-                        key_char: None,
-                        modifiers: Modifiers::default(),
+                    key_down = Some(KeyDownEvent {
+                        keystroke: Keystroke {
+                            key: key.to_string(),
+                            key_char: None,
+                            modifiers: Modifiers::default(),
+                        },
+                        is_held: false,
+                        prefer_character_input: false,
                     });
                 }
             }
@@ -8488,10 +8520,10 @@ impl Window {
             self.pending_modifier.modifiers = event.modifiers
         } else if let Some(key_down_event) = event.downcast_ref::<KeyDownEvent>() {
             self.pending_modifier.saw_keystroke = true;
-            keystroke = Some(key_down_event.keystroke.clone());
+            key_down = Some(key_down_event.clone());
         }
 
-        let Some(keystroke) = keystroke else {
+        let Some(key_down) = key_down else {
             self.finish_dispatch_key_event(event, dispatch_path, self.context_stack(), cx);
             return;
         };
@@ -8503,68 +8535,61 @@ impl Window {
             return;
         }
 
-        let mut currently_pending = self.pending_input.take().unwrap_or_default();
-        if currently_pending.focus.is_some() && currently_pending.focus != self.focus {
-            currently_pending = PendingInput::default();
-        }
+        self.ensure_key_dispatch_tree_current(cx);
+        let mut currently_pending = self
+            .pending_input
+            .take()
+            .filter(|pending| pending.focus == self.focus)
+            .unwrap_or_default();
+        let mut strokes = std::mem::take(&mut currently_pending.events);
+        let is_held = key_down.is_held;
+        let has_character = key_down.keystroke.key_char.is_some();
+        strokes.push(key_down);
 
-        let match_result = self.rendered_frame.dispatch_tree.dispatch_key(
-            currently_pending.keystrokes,
-            keystroke,
-            &dispatch_path,
-        );
+        let (node_id, context_stack, bindings, pending, input_state) = loop {
+            let contexts = self.context_stack();
+            let input_state = self.key_input_state(
+                has_character || strokes.iter().any(|stroke| stroke.prefer_character_input),
+                cx,
+            );
+            let node_id = self.focus_node_id_in_rendered_frame(self.focus);
+            let tree = &self.rendered_frame.dispatch_tree;
+            let eligible = self.key_binding_eligibility(&contexts, input_state, cx);
+            let (bindings, pending) = tree.match_input(&strokes, &contexts, &eligible);
 
-        if !match_result.to_replay.is_empty() {
-            self.replay_pending_input(match_result.to_replay, cx);
+            if pending || !bindings.is_empty() || strokes.len() == 1 {
+                break (node_id, contexts, bindings, pending, input_state);
+            }
+
+            let pending_count = strokes.len() - 1;
+            let replay = tree.replay_prefix(&mut strokes, pending_count, &contexts, &eligible);
+            let generation = self.pending_key_input_generation;
+            self.replay_pending_stroke(replay, &contexts, cx);
             cx.propagate_event = true;
-        }
+            self.ensure_key_dispatch_tree_current(cx);
+            if generation != self.pending_key_input_generation {
+                // Only the new stroke belongs to the new owner.
+                let buffered_count = strokes.len() - 1;
+                strokes.drain(..buffered_count);
+                currently_pending = PendingInput::default();
+            }
+        };
 
-        if !match_result.pending.is_empty() {
+        if pending {
             currently_pending.timer.take();
-            currently_pending.keystrokes = match_result.pending;
+            currently_pending.keystrokes =
+                strokes.iter().map(|event| event.keystroke.clone()).collect();
+            currently_pending.events = strokes;
             currently_pending.focus = self.focus;
-
-            let text_input_requires_timeout = event
-                .downcast_ref::<KeyDownEvent>()
-                .filter(|key_down| key_down.keystroke.key_char.is_some())
-                .and_then(|_| self.platform_window.take_input_handler())
-                .map_or(false, |mut input_handler| {
-                    let accepts = input_handler.accepts_text_input(self, cx);
-                    self.platform_window.set_input_handler(input_handler);
-                    accepts
-                });
-
             currently_pending.needs_timeout |=
-                match_result.pending_has_binding || text_input_requires_timeout;
+                !bindings.is_empty() || (has_character && input_state.accepts_text_input);
 
             if currently_pending.needs_timeout {
                 currently_pending.timer = Some(self.spawn(cx, async move |cx| {
                     cx.background_executor.timer(Duration::from_secs(1)).await;
-                    cx.update(move |window, cx| {
-                        let Some(currently_pending) = window
-                            .pending_input
-                            .take()
-                            .filter(|pending| pending.focus == window.focus)
-                        else {
-                            return;
-                        };
-
-                        let node_id = window.focus_node_id_in_rendered_frame(window.focus);
-                        let dispatch_path =
-                            window.rendered_frame.dispatch_tree.dispatch_path(node_id);
-
-                        let to_replay = window
-                            .rendered_frame
-                            .dispatch_tree
-                            .flush_dispatch(currently_pending.keystrokes, &dispatch_path);
-
-                        window.pending_input_changed(cx);
-                        window.replay_pending_input(to_replay, cx)
-                    })
-                    .log_err();
+                    cx.update(|window, cx| window.flush_pending_key_input(cx))
+                        .log_err();
                 }));
-            } else {
-                currently_pending.timer = None;
             }
             self.pending_input = Some(currently_pending);
             self.pending_input_changed(cx);
@@ -8572,39 +8597,76 @@ impl Window {
             return;
         }
 
-        let skip_bindings = event
-            .downcast_ref::<KeyDownEvent>()
-            .filter(|key_down_event| key_down_event.prefer_character_input)
-            .map(|_| {
-                self.platform_window
-                    .take_input_handler()
-                    .map_or(false, |mut input_handler| {
-                        let accepts = input_handler.accepts_text_input(self, cx);
-                        self.platform_window.set_input_handler(input_handler);
-                        // If modifiers are not excessive (e.g. AltGr), and the input handler is accepting text input,
-                        // we prefer the text input over bindings.
-                        accepts
-                    })
-            })
-            .unwrap_or(false);
-
-        if !skip_bindings {
-            for binding in match_result.bindings {
-                self.dispatch_action_on_node(node_id, binding.action.as_ref(), cx);
-                if !cx.propagate_event {
-                    self.dispatch_keystroke_observers(
-                        event,
-                        Some(binding.action),
-                        match_result.context_stack,
-                        cx,
-                    );
-                    self.pending_input_changed(cx);
-                    return;
-                }
-            }
+        if self.dispatch_key_bindings(node_id, event, is_held, bindings, &context_stack, cx) {
+            self.pending_input_changed(cx);
+            return;
         }
 
-        self.finish_dispatch_key_event(event, dispatch_path, match_result.context_stack, cx);
+        let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
+        self.finish_dispatch_key_event(event, dispatch_path, context_stack, cx);
+        self.pending_input_changed(cx);
+    }
+
+    fn key_input_state(&mut self, needs_text_state: bool, cx: &mut App) -> KeyInputState {
+        if !(needs_text_state || self.key_binding_filter.is_some()) {
+            return KeyInputState::default();
+        }
+
+        let include_composition = self.key_binding_filter.is_some();
+        let Some(mut input_handler) = self.platform_window.take_input_handler() else {
+            return KeyInputState::default();
+        };
+        let state = KeyInputState {
+            accepts_text_input: input_handler.accepts_text_input(self, cx),
+            is_composing: include_composition && input_handler.has_marked_text(self, cx),
+        };
+        self.platform_window.set_input_handler(input_handler);
+        state
+    }
+
+    fn key_binding_eligibility<'a>(
+        &'a self,
+        contexts: &'a [KeyContext],
+        state: KeyInputState,
+        cx: &'a App,
+    ) -> impl Fn(&KeyBinding, &[KeyDownEvent]) -> bool + Copy + 'a {
+        move |binding, input| {
+            if state.accepts_text_input && input.iter().any(|event| event.prefer_character_input) {
+                return false;
+            }
+            self.key_binding_filter
+                .as_ref()
+                .is_none_or(|filter| filter(binding, input, contexts, state, self, cx))
+        }
+    }
+
+    fn flush_pending_key_input(&mut self, cx: &mut App) {
+        self.ensure_key_dispatch_tree_current(cx);
+        let Some(pending) = self
+            .pending_input
+            .take()
+            .filter(|pending| pending.focus == self.focus)
+        else {
+            return;
+        };
+        let mut strokes = pending.events;
+        let generation = self.pending_key_input_generation;
+        while !strokes.is_empty() && generation == self.pending_key_input_generation {
+            let contexts = self.context_stack();
+            let state = self.key_input_state(
+                strokes.iter().any(|stroke| stroke.prefer_character_input),
+                cx,
+            );
+            let stroke_count = strokes.len();
+            let replay = self.rendered_frame.dispatch_tree.replay_prefix(
+                &mut strokes,
+                stroke_count,
+                &contexts,
+                &self.key_binding_eligibility(&contexts, state, cx),
+            );
+            self.replay_pending_stroke(replay, &contexts, cx);
+            self.ensure_key_dispatch_tree_current(cx);
+        }
         self.pending_input_changed(cx);
     }
 
@@ -8718,8 +8780,47 @@ impl Window {
         self.pending_input.is_some()
     }
 
-    pub(crate) fn clear_pending_keystrokes(&mut self) {
-        self.pending_input.take();
+    /// Cancel any pending key sequence and discard its buffered input.
+    ///
+    /// Call this whenever input ownership changes without a focus change, including
+    /// when opening or closing a modal that retains the focused element.
+    pub fn invalidate_pending_key_input(&mut self, cx: &mut App) {
+        if self.clear_pending_keystrokes() {
+            // Ownership changes can occur while an observer's entity is being updated.
+            self.defer(cx, |window, cx| window.pending_input_changed(cx));
+        }
+    }
+
+    pub(crate) fn clear_pending_keystrokes(&mut self) -> bool {
+        self.pending_key_input_generation = self.pending_key_input_generation.wrapping_add(1);
+        self.pending_input.take().is_some()
+    }
+
+    /// Filter binding candidates before complete, pending and replay matches are determined.
+    /// The input slice contains the original events that match the candidate's prefix.
+    /// Return true to allow the candidate. Context predicates continue to apply.
+    /// The filter runs while reading the keymap and must not change it.
+    pub fn set_key_binding_filter(
+        &mut self,
+        filter: impl Fn(
+            &KeyBinding,
+            &[KeyDownEvent],
+            &[KeyContext],
+            KeyInputState,
+            &Window,
+            &App,
+        ) -> bool
+        + 'static,
+        cx: &mut App,
+    ) {
+        self.key_binding_filter = Some(Box::new(filter));
+        self.invalidate_pending_key_input(cx);
+    }
+
+    /// Remove the window's candidate filter.
+    pub fn clear_key_binding_filter(&mut self, cx: &mut App) {
+        self.key_binding_filter = None;
+        self.invalidate_pending_key_input(cx);
     }
 
     /// Returns the currently pending input keystrokes that might result in a multi-stroke key binding.
@@ -8729,41 +8830,66 @@ impl Window {
             .map(|pending_input| pending_input.keystrokes.as_slice())
     }
 
-    fn replay_pending_input(&mut self, replays: SmallVec<[Replay; 1]>, cx: &mut App) {
+    fn dispatch_key_bindings(
+        &mut self,
+        node_id: DispatchNodeId,
+        event: &dyn Any,
+        is_held: bool,
+        bindings: SmallVec<[KeyBinding; 1]>,
+        contexts: &[KeyContext],
+        cx: &mut App,
+    ) -> bool {
+        let generation = self.pending_key_input_generation;
+        for binding in bindings {
+            cx.propagate_event = self.dispatch_action_on_node(
+                node_id,
+                binding.action.as_ref(),
+                ActionOrigin::Keyboard { is_held },
+                binding.dispatch_id(),
+                cx,
+            );
+            if !cx.propagate_event {
+                self.dispatch_keystroke_observers(
+                    event,
+                    Some(binding.action),
+                    contexts.to_vec(),
+                    cx,
+                );
+                return true;
+            }
+            if generation != self.pending_key_input_generation {
+                break;
+            }
+        }
+        false
+    }
+
+    fn replay_pending_stroke(&mut self, replay: Replay, contexts: &[KeyContext], cx: &mut App) {
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
+        let generation = self.pending_key_input_generation;
+        cx.propagate_event = true;
+        if self.dispatch_key_bindings(
+            node_id,
+            &replay.event,
+            replay.event.is_held,
+            replay.bindings,
+            contexts,
+            cx,
+        ) || self.pending_key_input_generation != generation
+        {
+            return;
+        }
 
-        'replay: for replay in replays {
-            let event = KeyDownEvent {
-                keystroke: replay.keystroke.clone(),
-                is_held: false,
-                prefer_character_input: true,
-            };
-
-            cx.propagate_event = true;
-            for binding in replay.bindings {
-                self.dispatch_action_on_node(node_id, binding.action.as_ref(), cx);
-                if !cx.propagate_event {
-                    self.dispatch_keystroke_observers(
-                        &event,
-                        Some(binding.action),
-                        Vec::default(),
-                        cx,
-                    );
-                    continue 'replay;
-                }
-            }
-
-            self.dispatch_key_down_up_event(&event, &dispatch_path, cx);
-            if !cx.propagate_event {
-                continue 'replay;
-            }
-            if let Some(input) = replay.keystroke.key_char.as_ref().cloned()
-                && let Some(mut input_handler) = self.platform_window.take_input_handler()
-            {
-                input_handler.dispatch_input(&input, self, cx);
-                self.platform_window.set_input_handler(input_handler)
-            }
+        self.dispatch_key_down_up_event(&replay.event, &dispatch_path, cx);
+        if !cx.propagate_event || self.pending_key_input_generation != generation {
+            return;
+        }
+        if let Some(input) = replay.event.keystroke.key_char
+            && let Some(mut input_handler) = self.platform_window.take_input_handler()
+        {
+            input_handler.dispatch_input(&input, self, cx);
+            self.platform_window.set_input_handler(input_handler)
         }
     }
 
@@ -8778,6 +8904,19 @@ impl Window {
     }
 
     fn dispatch_action_on_node(
+        &mut self,
+        node_id: DispatchNodeId,
+        action: &dyn Action,
+        origin: ActionOrigin,
+        binding_id: Option<KeyBindingId>,
+        cx: &mut App,
+    ) -> bool {
+        cx.with_action_dispatch(origin, binding_id, |cx| {
+            self.dispatch_action_on_node_inner(node_id, action, cx)
+        })
+    }
+
+    fn dispatch_action_on_node_inner(
         &mut self,
         node_id: DispatchNodeId,
         action: &dyn Action,

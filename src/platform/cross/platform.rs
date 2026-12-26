@@ -1894,25 +1894,34 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                 );
             }
 
-            winit::event::WindowEvent::KeyboardInput {
-                event:
-                    winit::event::KeyEvent {
-                        logical_key,
-                        state,
-                        text,
-                        repeat,
-                        ..
-                    },
-                ..
-            } => {
-                let modifiers = self.current_modifiers;
+            winit::event::WindowEvent::KeyboardInput { event, .. } => {
+                #[cfg(not(target_family = "wasm"))]
+                let native_text = {
+                    use winit::platform::modifier_supplement::KeyEventExtModifierSupplement as _;
+                    event.text_with_all_modifiers()
+                };
+                #[cfg(target_family = "wasm")]
+                let native_text = event.text.as_deref();
 
-                if let Some(keystroke) = winit_key_to_keystroke(&logical_key, modifiers, &text) {
+                let modifiers = self.current_modifiers;
+                let state = event.state;
+
+                if matches!(event.logical_key, winit::keyboard::Key::Dead(_))
+                    && state == winit::event::ElementState::Pressed
+                    && let Some(mut input_handler) = window.0.state.input_handler.take()
+                {
+                    input_handler.invalidate_pending_key_input();
+                    window.0.state.input_handler.replace(Some(input_handler));
+                }
+
+                if let Some(keystroke) =
+                    winit_key_to_keystroke(&event.logical_key, modifiers, native_text)
+                {
                     let (platform_event, key_char) = match state {
                         winit::event::ElementState::Pressed => (
                             PlatformInput::KeyDown(KeyDownEvent {
                                 keystroke: keystroke.clone(),
-                                is_held: repeat,
+                                is_held: event.repeat,
                                 prefer_character_input: false,
                             }),
                             keystroke.key_char,
@@ -2356,7 +2365,7 @@ fn handle_ime_event(window: &CrossWindow, ime: &winit::event::Ime) {
             if !had_preedit && !accepts_ime_commit_without_preedit(window) {
                 return;
             }
-            input_handler.replace_text_in_range(None, text);
+            input_handler.commit_text(text);
             input_handler.update_ime_cursor();
         }
         winit::event::Ime::Disabled => {
@@ -2595,10 +2604,18 @@ fn find_action_at_index<'a>(
 fn winit_key_to_keystroke(
     logical_key: &winit::keyboard::Key,
     modifiers: Modifiers,
-    text: &Option<winit::keyboard::SmolStr>,
+    text_with_all_modifiers: Option<&str>,
 ) -> Option<Keystroke> {
     use winit::keyboard::Key as WKey;
     use winit::keyboard::NamedKey;
+
+    // Winit's ordinary text can be the logical letter on Ctrl and Command
+    // shortcuts. Use the native payload so AltGr and composed text still work.
+    let text = text_with_all_modifiers.filter(|text| {
+        !modifiers.platform && !text.is_empty() && !text.chars().any(char::is_control)
+    });
+    let unmodified_text =
+        !modifiers.control && !modifiers.platform && !modifiers.function && !modifiers.alt;
 
     let (key, key_char) = match logical_key {
         WKey::Named(named) => {
@@ -2641,39 +2658,29 @@ fn winit_key_to_keystroke(
                 _ => return None,
             };
             let key_char = match named {
-                NamedKey::Space
-                    if !modifiers.control
-                        && !modifiers.platform
-                        && !modifiers.function
-                        && !modifiers.alt =>
-                {
-                    Some(" ".to_string())
-                }
-
+                NamedKey::Space => text.or_else(|| unmodified_text.then_some(" ")),
                 _ => None,
             };
-            (key_name.to_string(), key_char)
+            (key_name.to_string(), key_char.map(str::to_owned))
         }
-        WKey::Character(ch) => {
-            let key = ch.to_lowercase();
-            let key_char = text.as_ref().map(|t| t.to_string()).or_else(|| {
-                if !modifiers.control
-                    && !modifiers.platform
-                    && !modifiers.function
-                    && !modifiers.alt
-                {
+        WKey::Character(character) => {
+            let key = character.to_lowercase();
+            let key_char = text.map(str::to_owned).or_else(|| {
+                (unmodified_text && text_with_all_modifiers.is_none()).then(|| {
                     if modifiers.shift {
-                        Some(ch.to_uppercase())
+                        character.to_uppercase()
                     } else {
-                        Some(ch.to_string())
+                        character.to_string()
                     }
-                } else {
-                    None
-                }
+                })
             });
             (key, key_char)
         }
-        WKey::Unidentified(_) | WKey::Dead(_) => return None,
+        WKey::Unidentified(_) => {
+            let text = text?;
+            (text.to_lowercase(), Some(text.to_owned()))
+        }
+        WKey::Dead(_) => return None,
     };
 
     Some(Keystroke {
@@ -2693,7 +2700,7 @@ mod tests {
     #[test]
     fn translates_space_to_text_input() {
         let keystroke =
-            winit_key_to_keystroke(&Key::Named(NamedKey::Space), Modifiers::default(), &None)
+            winit_key_to_keystroke(&Key::Named(NamedKey::Space), Modifiers::default(), None)
                 .expect("space should produce a keystroke");
 
         assert_eq!(keystroke.key, "space");
@@ -2708,12 +2715,58 @@ mod tests {
                 platform: true,
                 ..Modifiers::default()
             },
-            &None,
+            Some(" "),
         )
         .expect("command-space should still produce a keystroke");
 
         assert_eq!(keystroke.key, "space");
         assert_eq!(keystroke.key_char, None);
+    }
+
+    #[test]
+    fn only_native_text_is_available_from_modified_keys() {
+        for (modifiers, native_text, expected) in [
+            (
+                Modifiers {
+                    platform: true,
+                    ..Default::default()
+                },
+                "k",
+                None,
+            ),
+            (
+                Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+                "\u{b}",
+                None,
+            ),
+            (
+                Modifiers {
+                    control: true,
+                    alt: true,
+                    ..Default::default()
+                },
+                "€",
+                Some("€"),
+            ),
+            (
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                "K",
+                Some("K"),
+            ),
+            (Modifiers::default(), "é", Some("é")),
+        ] {
+            let keystroke =
+                winit_key_to_keystroke(&Key::Character("k".into()), modifiers, Some(native_text))
+                    .expect("the logical key remains available for matching");
+            assert_eq!(keystroke.key, "k");
+            assert_eq!(keystroke.key_char.as_deref(), expected);
+        }
     }
 
     const TEST_FORMAT: ClipboardFormat = ClipboardFormat {
