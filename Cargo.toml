@@ -121,7 +121,6 @@ web-time = "1.0"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 clipboard-rs = { version = "0.3.5", default-features = false, features = ["image", "wayland"] }
-device_query = "2.1"
 winit = "0.30.12"
 wgpu = { version = "31", default-features = false, features = [
     "web",
@@ -150,6 +149,9 @@ rfd = "0.17.2"
 smol = "2.0"
 util = { package = "gpui_util", version = "0.2.2" }
 usvg = { version = "0.47.0", default-features = false }
+
+[target.'cfg(not(any(target_family = "wasm", target_os = "macos")))'.dependencies]
+device_query = "2.1"
 
 # Precision touchpad scrolling (DirectManipulation) and the background
 # executor's high-resolution timers.
