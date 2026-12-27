@@ -4,8 +4,9 @@
 //! (renderer and swapchain). The UI thread posts finished frames and reads
 //! feedback through a shared inbox; it never acquires, submits, presents or
 //! configures a swapchain, and it never waits on this thread except for a
-//! bounded time at window close ([`CLOSE_WAIT`]), renderer queries and
-//! shutdown ([`SHUTDOWN_WAIT`]).
+//! bounded time at window close ([`CLOSE_WAIT`]), renderer queries, a resize
+//! step on Windows ([`ThreadedCompositor::release_and_wait`]) and shutdown
+//! ([`SHUTDOWN_WAIT`]).
 //!
 //! A pass of the loop: wait until a window has work (a new packet, a new
 //! external-surface frame, a new window size), a command, or a capture to
@@ -74,6 +75,8 @@ pub(crate) const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 const PARK: Duration = Duration::from_millis(50);
 const QUICK_RETRY: Duration = Duration::from_millis(1);
 const QUICK_RETRIES: u32 = 2;
+/// How long a resize step waits for its frame to be presented.
+const RESIZE_WAIT: Duration = Duration::from_millis(100);
 /// Poll interval while element captures wait for their readback.
 const CAPTURE_POLL: Duration = Duration::from_millis(4);
 /// The host's heartbeat while idle.
@@ -112,11 +115,16 @@ struct Slot {
     wants_credit: bool,
     redraw: bool,
     need_renderer: bool,
+    /// The UI is handling a resize: draw nothing until it has posted the
+    /// frame for the new size.
+    held: bool,
+    /// The compositor is drawing this window.
+    busy: bool,
 }
 
 impl Slot {
     fn has_work(&self) -> bool {
-        self.pending.is_some() || self.surface_frame || self.size.is_some()
+        !self.held && (self.pending.is_some() || self.surface_frame || self.size.is_some())
     }
 }
 
@@ -137,6 +145,8 @@ struct Shared {
     work: Condvar,
     /// Signalled when the thread has stopped.
     stopped: Condvar,
+    /// Signalled when a window has been drawn.
+    drawn: Condvar,
     proxy: Option<Mutex<EventLoopProxy<CrossEvent>>>,
     /// A `CrossEvent::Compositor` is on its way and not handled yet.
     ui_wake_sent: AtomicBool,
@@ -182,6 +192,7 @@ impl ThreadedCompositor {
             inbox: Mutex::new(Inbox::default()),
             work: Condvar::new(),
             stopped: Condvar::new(),
+            drawn: Condvar::new(),
             proxy: proxy.map(Mutex::new),
             ui_wake_sent: AtomicBool::new(false),
             attention: AtomicBool::new(false),
@@ -323,6 +334,46 @@ impl ThreadedCompositor {
         }
     }
 
+    /// Stop drawing `key` until [`Self::release_and_wait`], so a new size is
+    /// never shown with the frame laid out for the old one.
+    pub(crate) fn hold(&self, key: WindowKey) {
+        if let Some(slot) = self.shared.inbox.lock().slots.get_mut(&key) {
+            slot.held = true;
+        }
+    }
+
+    /// Draw `key` again and wait until its new size and frame are presented.
+    /// Only for a resize: Windows shows the new window size as soon as the
+    /// message returns. `false` past [`RESIZE_WAIT`].
+    pub(crate) fn release_and_wait(&self, key: WindowKey) -> bool {
+        let deadline = Instant::now() + RESIZE_WAIT;
+        let mut inbox = self.shared.inbox.lock();
+        if let Some(slot) = inbox.slots.get_mut(&key) {
+            slot.held = false;
+        }
+        self.shared.work.notify_one();
+        loop {
+            let done = inbox.stopped
+                || inbox.slots.get(&key).is_none_or(|slot| {
+                    !slot.has_target
+                        || (!slot.busy && slot.size.is_none() && slot.pending.is_none())
+                });
+            if done {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            self.shared
+                .drawn
+                .wait_for(&mut inbox, Duration::from_millis(1));
+            // Configuring or presenting a swapchain may send this thread a
+            // window message and wait for the answer.
+            #[cfg(target_os = "windows")]
+            parking_lot::MutexGuard::unlocked(&mut inbox, dispatch_sent_messages);
+        }
+    }
+
     pub(crate) fn take_requests(&self, key: WindowKey) -> RendererRequests {
         let mut inbox = self.shared.inbox.lock();
         inbox
@@ -430,6 +481,20 @@ impl ThreadedCompositor {
 impl Drop for ThreadedCompositor {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// Handle messages other threads sent to this thread's windows, and no
+/// posted or input message.
+#[cfg(target_os = "windows")]
+fn dispatch_sent_messages() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MSG, PM_NOREMOVE, PM_QS_SENDMESSAGE, PeekMessageW,
+    };
+    let mut message = MSG::default();
+    // SAFETY: `message` is a valid out pointer for the length of the call.
+    unsafe {
+        let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
     }
 }
 
@@ -573,6 +638,10 @@ impl Worker {
         }
         for key in work.dirty {
             self.draw_window(key);
+            if let Some(slot) = self.shared.inbox.lock().slots.get_mut(&key) {
+                slot.busy = false;
+            }
+            self.shared.drawn.notify_all();
         }
         for (key, job) in runs {
             job(self.targets.get_mut(&key).map(|target| &mut target.inner));
@@ -676,6 +745,10 @@ impl Worker {
             let Some(slot) = inbox.slots.get_mut(&key) else {
                 return;
             };
+            if slot.held {
+                return;
+            }
+            slot.busy = true;
             (
                 slot.size.take(),
                 std::mem::take(&mut slot.surface_frame),
@@ -927,6 +1000,34 @@ mod tests {
         assert!(compositor.frame_credit(key));
         let service = compositor.service();
         assert_eq!(service.redraw, vec![key], "the waiting UI is woken");
+        compositor.shutdown();
+    }
+
+    /// A held window draws nothing; releasing it presents the new size and
+    /// the frame posted for it before returning.
+    #[test]
+    fn a_resize_is_presented_before_the_wait_returns() {
+        let Some(context) = gpu() else { return };
+        let compositor = ThreadedCompositor::start(None).unwrap();
+        let key = compositor.new_key();
+        compositor.add(key, headless(&context));
+        flush(&compositor, key);
+        let frame = {
+            let mut scene = FrameScene::default();
+            scene.finish();
+            scene
+        };
+        compositor.hold(key);
+        assert!(compositor.resize(key, (SIDE * 2, SIDE * 2)));
+        compositor.post(key, FramePacket::new(&frame, &[], Vec::new()));
+        flush(&compositor, key);
+        assert!(!compositor.frame_credit(key), "drawn while held");
+        assert!(compositor.release_and_wait(key));
+        assert!(compositor.frame_credit(key));
+        let size = compositor
+            .query(key, LONG, |target| target.renderer().frame_size())
+            .expect("answers");
+        assert_eq!(size, (SIDE * 2, SIDE * 2));
         compositor.shutdown();
     }
 

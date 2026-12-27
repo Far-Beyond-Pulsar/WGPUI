@@ -1778,9 +1778,10 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                 let scale_factor = window.scale_factor();
 
                 // Inline: the swapchain is reconfigured now. Threaded: the
-                // compositor reconfigures to the newest size before its next
-                // image, and shows the scene it holds at that size until the
-                // UI's new layout arrives (never waits for it, T4).
+                // compositor is held until the frame for this size is posted,
+                // so it never shows the old layout at the new size.
+                #[cfg(target_os = "windows")]
+                window.0.compositor.begin_resize(window.0.compositor_key);
                 window.resized(physical_size);
                 let size = crate::Size {
                     width: crate::Pixels(physical_size.width as f32 / scale_factor),
@@ -1794,6 +1795,16 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                     .invoke_mut(&window.0.state.callbacks.on_resize, |cb| {
                         cb(size, scale_factor);
                     });
+
+                // Draw now and present before returning. The redraw requested
+                // above arrives as WM_PAINT, which Windows delivers only when
+                // the queue is otherwise empty: during a drag it can be many
+                // sizes late.
+                #[cfg(target_os = "windows")]
+                {
+                    window.request_frame(true);
+                    window.0.compositor.finish_resize(window.0.compositor_key);
+                }
             }
 
             winit::event::WindowEvent::Occluded(false) => {
@@ -1874,24 +1885,7 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                 // `WGPUI_DEBUG_UI_STALL_MS`: a slow UI frame on purpose.
                 crate::debug_ui_stall::maybe_stall();
 
-                // `force_render` means "the cached-view fast paths cannot be
-                // trusted this frame": the renderer's last frame did not
-                // complete (no swapchain image) or the swapchain was resized.
-                // A new surface frame alone never forces a render:
-                // `refresh_buffers` turns it into a display-only re-present.
-                let force_render = window.force_render();
-                let frame_credit = window.frame_credit();
-
-                wgpui_scope!("Main: on_request_frame callback");
-                window.0.state.callbacks.invoke_mut(
-                    &window.0.state.callbacks.on_request_frame,
-                    |cb| {
-                        cb(crate::RequestFrameOptions {
-                            force_render,
-                            frame_credit,
-                        });
-                    },
-                );
+                window.request_frame(false);
             }
 
             winit::event::WindowEvent::KeyboardInput {
