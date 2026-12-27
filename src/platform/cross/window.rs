@@ -309,6 +309,30 @@ impl CrossWindow {
         }
     }
 
+    /// Draw and present a frame now, if the window has anything to draw.
+    pub(crate) fn request_frame(&self, resizing: bool) {
+        // `force_render` means "the cached-view fast paths cannot be trusted
+        // this frame": the renderer's last frame did not complete (no
+        // swapchain image) or the swapchain was resized. A new surface frame
+        // alone never forces a render: `refresh_buffers` turns it into a
+        // display-only re-present.
+        let force_render = self.force_render();
+        // A resize step posts its frame even over one not taken yet.
+        let frame_credit =
+            (resizing && self.0.compositor.is_threaded()) || self.frame_credit();
+
+        wgpui_scope!("Main: on_request_frame callback");
+        self.0
+            .state
+            .callbacks
+            .invoke_mut(&self.0.state.callbacks.on_request_frame, |cb| {
+                cb(crate::RequestFrameOptions {
+                    force_render,
+                    frame_credit,
+                });
+            });
+    }
+
     /// The window's client area changed to `size` (physical, non-zero).
     pub(crate) fn resized(&self, size: winit::dpi::PhysicalSize<u32>) {
         let key = self.0.compositor_key;

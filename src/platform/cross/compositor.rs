@@ -411,6 +411,23 @@ impl Compositor {
         }
     }
 
+    /// A resize is being handled: draw nothing for `key` until
+    /// [`Self::finish_resize`]. The inline driver draws on this thread anyway.
+    pub(crate) fn begin_resize(&self, key: WindowKey) {
+        if let Self::Threaded(threaded) = self {
+            threaded.hold(key);
+        }
+    }
+
+    /// Present the new size and its frame before returning.
+    pub(crate) fn finish_resize(&self, key: WindowKey) {
+        if let Self::Threaded(threaded) = self
+            && !threaded.release_and_wait(key)
+        {
+            crate::render_stats::count("compositor: resize wait timed out");
+        }
+    }
+
     /// Whether `key`'s window shows the desktop through it
     /// ([`WgpuRenderer::set_transparent`]).
     #[cfg(target_os = "windows")]
