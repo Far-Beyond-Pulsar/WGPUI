@@ -76,15 +76,7 @@ impl TripleBuffer {
 /// Maps `SurfaceId` to triple-buffered texture sets.
 pub struct SurfaceRegistry {
     surfaces: Mutex<HashMap<SurfaceId, TripleBuffer>>,
-    /// Per surface, what to call when the compositor takes a frame (see
-    /// [`Self::set_consumed_waker`]). Apart from the buffers: a resize
-    /// replaces those, the producer waiting on them stays.
-    consumed_wakers: Mutex<HashMap<SurfaceId, ConsumedWaker>>,
 }
-
-/// Called when the compositor takes a surface's frame: its producer may draw
-/// the next one.
-pub type ConsumedWaker = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 /// Surface ids are unique across registries, not just within one: after a
 /// device loss the platform makes a new registry, and a view still holding a
@@ -96,33 +88,6 @@ impl SurfaceRegistry {
     pub fn new() -> Self {
         Self {
             surfaces: Mutex::new(HashMap::new()),
-            consumed_wakers: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// Call `waker` each time the compositor takes surface `id`'s published
-    /// frame (`None`: stop). A producer that holds back while
-    /// [`Self::has_unconsumed_frame`] is true waits on this instead of
-    /// polling: it draws the moment its last frame is taken, not up to a
-    /// poll interval later. The waker runs on the compositor's thread and
-    /// must only signal (wake a thread), never block.
-    pub fn set_consumed_waker(&self, id: SurfaceId, waker: Option<ConsumedWaker>) {
-        let mut wakers = self.consumed_wakers.lock().unwrap();
-        match waker {
-            Some(waker) => {
-                wakers.insert(id, waker);
-            }
-            None => {
-                wakers.remove(&id);
-            }
-        }
-    }
-
-    /// The compositor took surface `id`'s frame: wake its producer.
-    fn frame_consumed(&self, id: SurfaceId) {
-        let waker = self.consumed_wakers.lock().unwrap().get(&id).cloned();
-        if let Some(waker) = waker {
-            waker();
         }
     }
 
@@ -255,15 +220,7 @@ impl SurfaceRegistry {
     ///
     /// Returns `true` if a swap occurred, `false` if GPU work is incomplete (compositor
     /// should reuse the current display buffer).
-    pub fn swap_ready_display(&self, device: &wgpu::Device, id: SurfaceId) -> bool {
-        let swapped = self.swap_ready_display_locked(device, id);
-        if swapped {
-            self.frame_consumed(id);
-        }
-        swapped
-    }
-
-    fn swap_ready_display_locked(&self, _device: &wgpu::Device, id: SurfaceId) -> bool {
+    pub fn swap_ready_display(&self, _device: &wgpu::Device, id: SurfaceId) -> bool {
         if let Some(tb) = self.lock_surfaces().get_mut(&id) {
             if tb.previous_display.is_some() && tb.frame_generation.load(Ordering::Acquire) == 0 {
                 return false;
@@ -285,11 +242,8 @@ impl SurfaceRegistry {
                     Ok(_) => {
                         tb.previous_display = None;
                         // Record consumption here too, not just in
-                        // `swap_ready_display_if_new`. Producers use
-                        // `has_unconsumed_frame` for backpressure, and if this
-                        // path (the fast blit) left the composited generation
-                        // behind, it would look to them like their frames were
-                        // never being consumed.
+                        // `swap_ready_display_if_new`, or `has_unconsumed_frame`
+                        // would say this frame was never taken.
                         tb.last_composited_generation
                             .store(tb.frame_generation.load(Ordering::Acquire), Ordering::Release);
                         return true;
@@ -410,7 +364,6 @@ impl SurfaceRegistry {
 
     /// Remove a surface from the registry.
     pub fn remove(&self, id: SurfaceId) {
-        self.consumed_wakers.lock().unwrap().remove(&id);
         self.lock_surfaces().remove(&id);
     }
 
@@ -471,14 +424,6 @@ impl SurfaceRegistry {
     /// buffer swap, and the generation store are atomic with respect to the
     /// producer's `swap_rendering_ready*`.
     pub fn swap_ready_display_if_new(&self, id: SurfaceId) -> bool {
-        let swapped = self.swap_ready_display_if_new_locked(id);
-        if swapped {
-            self.frame_consumed(id);
-        }
-        swapped
-    }
-
-    fn swap_ready_display_if_new_locked(&self, id: SurfaceId) -> bool {
         if let Some(tb) = self.lock_surfaces().get_mut(&id) {
             let current_gen = tb.frame_generation.load(Ordering::Acquire);
             let last = tb.last_composited_generation.load(Ordering::Acquire);
@@ -514,14 +459,9 @@ impl SurfaceRegistry {
     /// The triple buffer holds exactly **one** `ready` frame: publishing a
     /// second before the first is consumed makes `swap_rendering_ready` recycle
     /// the unconsumed buffer as the next render target, discarding that frame's
-    /// pixels. The GPU work, command buffers and per-frame allocations behind it
-    /// are not free, though — so an external render thread that ignores this is
-    /// an unbounded producer feeding a display-rate consumer.
-    ///
-    /// Render threads should use this for backpressure: skip producing while it
-    /// returns true. Prefer a *bounded* wait — the fast-blit consumer
-    /// ([`swap_ready_display`](Self::swap_ready_display)) does not advance the
-    /// composited generation, so this can stay true indefinitely on that path.
+    /// pixels. That is how a producer faster than the window runs at its own
+    /// rate; one that draws only what will be shown skips a frame while this
+    /// is true.
     pub fn has_unconsumed_frame(&self, id: SurfaceId) -> bool {
         self.surfaces
             .lock()

@@ -4,8 +4,8 @@
 //! With the thread on, one thread ("UI compositor") owns every window's
 //! swapchain and renderer: the UI thread hands it finished frames and never
 //! waits on the GPU or on vsync, and a new frame of an external surface (the
-//! 3D viewport) is composited without the UI thread. Off by default; Windows
-//! only for now. Read once, when the platform starts.
+//! 3D viewport) is composited without the UI thread. On by default on Windows,
+//! the only platform that has it for now. Read once, when the platform starts.
 
 use std::sync::{
     OnceLock,
@@ -37,8 +37,9 @@ pub fn enabled() -> bool {
     match OVERRIDE.load(Ordering::Acquire) {
         1 => false,
         2 => true,
-        _ => std::env::var("WGPUI_COMPOSITOR_THREAD")
-            .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "on")),
+        _ => std::env::var("WGPUI_COMPOSITOR_THREAD").map_or(cfg!(target_os = "windows"), |value| {
+            matches!(value.trim(), "1" | "true" | "on")
+        }),
     }
 }
 
