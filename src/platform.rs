@@ -988,6 +988,25 @@ impl PlatformInputHandler {
             .ok();
     }
 
+    pub(crate) fn commit_text(&mut self, text: &str) {
+        self.cx
+            .update(|window, cx| {
+                window.invalidate_pending_key_input(cx);
+                self.handler.replace_text_in_range(None, text, window, cx);
+            })
+            .ok();
+    }
+
+    pub(crate) fn invalidate_pending_key_input(&mut self) {
+        self.cx
+            .update(|window, cx| window.invalidate_pending_key_input(cx))
+            .ok();
+    }
+
+    pub(crate) fn has_marked_text(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        self.handler.marked_text_range(window, cx).is_some()
+    }
+
     pub fn replace_and_mark_text_in_range(
         &mut self,
         range_utf16: Option<Range<usize>>,
@@ -996,6 +1015,7 @@ impl PlatformInputHandler {
     ) {
         self.cx
             .update(|window, cx| {
+                window.invalidate_pending_key_input(cx);
                 self.handler.replace_and_mark_text_in_range(
                     range_utf16,
                     new_text,
@@ -1009,7 +1029,10 @@ impl PlatformInputHandler {
 
     pub(crate) fn unmark_text(&mut self) {
         self.cx
-            .update(|window, cx| self.handler.unmark_text(window, cx))
+            .update(|window, cx| {
+                window.invalidate_pending_key_input(cx);
+                self.handler.unmark_text(window, cx);
+            })
             .ok();
     }
 

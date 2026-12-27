@@ -146,6 +146,15 @@ impl Keymap {
         input: &[impl AsKeystroke],
         context_stack: &[KeyContext],
     ) -> (SmallVec<[KeyBinding; 1]>, bool) {
+        self.bindings_for_input_filtered(input, context_stack, |_| true)
+    }
+
+    pub(crate) fn bindings_for_input_filtered(
+        &self,
+        input: &[impl AsKeystroke],
+        context_stack: &[KeyContext],
+        eligible: impl Fn(&KeyBinding) -> bool,
+    ) -> (SmallVec<[KeyBinding; 1]>, bool) {
         let mut matched_bindings = SmallVec::<[(usize, BindingIndex, &KeyBinding); 1]>::new();
         let mut pending_bindings = SmallVec::<[(BindingIndex, &KeyBinding); 1]>::new();
 
@@ -156,6 +165,9 @@ impl Keymap {
             let Some(pending) = binding.match_keystrokes(input) else {
                 continue;
             };
+            if !eligible(binding) {
+                continue;
+            }
 
             if !pending {
                 matched_bindings.push((depth, BindingIndex(ix), binding));

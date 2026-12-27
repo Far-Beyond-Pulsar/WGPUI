@@ -45,7 +45,7 @@ use crate::{
     Action, ActionBuildError, ActionRegistry, Any, AnyView, AnyWindowHandle, AppContext, Arena,
     ArenaBox, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem, Colors, CursorStyle,
     DispatchPhase, DisplayId, EventEmitter, FocusHandle, FocusMap, ForegroundExecutor, Global,
-    GlobalColors, InvalidationRequest, KeyBinding, KeyContext, Keymap, Keystroke, LayoutId, Menu,
+    GlobalColors, InvalidationRequest, KeyBinding, KeyBindingId, KeyContext, Keymap, Keystroke, LayoutId, Menu,
     MenuItem, OwnedMenu, PathPromptOptions, Pixels, Platform, PlatformDisplay, PlatformKeyboardLayout,
     PlatformKeyboardMapper, Point, Priority, PromptBuilder, PromptButton, PromptHandle,
     PromptLevel, Render, RenderImage, RenderablePromptHandle, Reservation, SharedString,
@@ -700,6 +700,7 @@ pub struct App {
     pub(crate) restart_path: Option<PathBuf>,
     pub(crate) layout_id_buffer: Vec<LayoutId>, // We recycle this memory across layout requests.
     pub(crate) propagate_event: bool,
+    action_dispatch: Option<ActionDispatch>,
     pub(crate) prompt_builder: Option<PromptBuilder>,
     pub(crate) window_invalidators_by_entity:
         FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
@@ -793,6 +794,7 @@ impl App {
                 window_closed_observers: SubscriberSet::new(),
                 layout_id_buffer: Default::default(),
                 propagate_event: true,
+                action_dispatch: None,
                 prompt_builder: Some(PromptBuilder::Default),
                 #[cfg(any(feature = "inspector", debug_assertions))]
                 inspector_renderer: None,
@@ -2296,7 +2298,49 @@ impl App {
         }
     }
 
+    /// Return the origin of the action currently being dispatched.
+    /// Direct action dispatch is independent even when called from a keyboard action.
+    pub fn action_origin(&self) -> ActionOrigin {
+        self.action_dispatch
+            .map_or(ActionOrigin::Programmatic, |dispatch| dispatch.origin)
+    }
+
+    /// Return the opt-in identity of the matching binding during keyboard action dispatch.
+    /// Direct dispatches and keyboard actions from unidentified bindings return `None`.
+    pub fn key_binding_id(&self) -> Option<KeyBindingId> {
+        self.action_dispatch.and_then(|dispatch| dispatch.binding_id)
+    }
+
+    pub(crate) fn is_dispatching_action(&self) -> bool {
+        self.action_dispatch.is_some()
+    }
+
+    pub(crate) fn with_action_dispatch(
+        &mut self,
+        origin: ActionOrigin,
+        binding_id: Option<KeyBindingId>,
+        dispatch: impl FnOnce(&mut Self),
+    ) -> bool {
+        let previous_dispatch = self
+            .action_dispatch
+            .replace(ActionDispatch { origin, binding_id });
+        let previous_propagation = self.propagate_event;
+        dispatch(self);
+        let propagate = self.propagate_event;
+        self.action_dispatch = previous_dispatch;
+        if previous_dispatch.is_some() {
+            self.propagate_event = previous_propagation;
+        }
+        propagate
+    }
+
     fn dispatch_global_action(&mut self, action: &dyn Action) {
+        self.with_action_dispatch(ActionOrigin::Programmatic, None, |cx| {
+            cx.dispatch_global_action_inner(action);
+        });
+    }
+
+    fn dispatch_global_action_inner(&mut self, action: &dyn Action) {
         self.propagate_event = true;
 
         if let Some(mut global_listeners) = self
@@ -2777,11 +2821,32 @@ pub struct AnyTooltip {
     pub check_visible_and_update: Rc<dyn Fn(Bounds<Pixels>, &mut Window, &mut App) -> bool>,
 }
 
+/// The source of an action invocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ActionOrigin {
+    /// A direct call to an action dispatch API.
+    Programmatic,
+    /// An action matched by a key binding.
+    Keyboard {
+        /// Whether the stroke that completed the binding was a held-key repeat.
+        is_held: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct ActionDispatch {
+    origin: ActionOrigin,
+    binding_id: Option<KeyBindingId>,
+}
+
 /// A keystroke event, and potentially the associated action
 #[derive(Debug)]
 pub struct KeystrokeEvent {
     /// The keystroke that occurred
     pub keystroke: Keystroke,
+
+    /// Whether this stroke was a held-key repeat.
+    pub is_held: bool,
 
     /// The action that was resolved for the keystroke, if any
     pub action: Option<Box<dyn Action>>,

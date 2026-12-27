@@ -32,6 +32,12 @@ pub struct KeyDownEvent {
     pub prefer_character_input: bool,
 }
 
+impl crate::AsKeystroke for KeyDownEvent {
+    fn as_keystroke(&self) -> &Keystroke {
+        &self.keystroke
+    }
+}
+
 impl Sealed for KeyDownEvent {}
 impl InputEvent for KeyDownEvent {
     fn to_platform_input(self) -> PlatformInput {
