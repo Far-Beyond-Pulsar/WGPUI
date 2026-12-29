@@ -480,6 +480,7 @@ pub fn wgpu_surface(handle: WgpuSurfaceHandle) -> WgpuSurface {
         style: StyleRefinement::default(),
         on_resize: None,
         defer_resize_until_mouse_up: false,
+        mirror: false,
     }
 }
 
@@ -496,6 +497,7 @@ pub struct WgpuSurface {
     style: StyleRefinement,
     on_resize: Option<Box<dyn Fn(u32, u32, &WgpuSurfaceHandle) + 'static>>,
     defer_resize_until_mouse_up: bool,
+    mirror: bool,
 }
 
 impl WgpuSurface {
@@ -507,6 +509,15 @@ impl WgpuSurface {
         callback: impl Fn(u32, u32, &WgpuSurfaceHandle) + 'static,
     ) -> Self {
         self.on_resize = Some(Box::new(callback));
+        self
+    }
+
+    /// Show the surface scaled to this element without ever resizing it, for a
+    /// second view of a surface another element sizes (a thumbnail of a
+    /// viewport). Two elements that both size one surface reallocate it on
+    /// every frame.
+    pub fn mirror(mut self) -> Self {
+        self.mirror = true;
         self
     }
 
@@ -551,6 +562,9 @@ impl Element for WgpuSurface {
         window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
+        if self.mirror {
+            return;
+        }
         // Compute pixel size accounting for scale factor
         let scale = window.scale_factor();
         let pixel_w = (bounds.size.width.0 * scale).round() as u32;
@@ -742,6 +756,38 @@ mod resize_tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert_eq!(surface.size(), expected);
+    }
+
+    struct Mirrored(WgpuSurfaceHandle);
+
+    impl Render for Mirrored {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(super::wgpu_surface(self.0.clone()).w(px(200.)).h(px(100.)))
+                .child(super::wgpu_surface(self.0.clone()).mirror().w(px(40.)).h(px(20.)))
+        }
+    }
+
+    #[crate::test]
+    fn a_mirror_shows_a_surface_without_resizing_it(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| Root::default());
+        if !cx.update(|window, _| window.use_test_gpu_device()) {
+            return; // No GPU adapter here.
+        }
+        let (surface, scale) = cx.update(|window, _| {
+            let surface = window
+                .create_wgpu_surface(64, 64, wgpu::TextureFormat::Rgba8UnormSrgb)
+                .expect("a surface on the test device");
+            (surface, window.scale_factor())
+        });
+        let shown = surface.clone();
+        let (_, cx) = cx.add_window_view(|_, _| Mirrored(shown));
+        cx.run_until_parked();
+        wait_for_size(
+            &surface,
+            ((200. * scale).round() as u32, (100. * scale).round() as u32),
+        );
     }
 
     #[crate::test]
