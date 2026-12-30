@@ -78,6 +78,24 @@ impl Default for WgpuOptions {
 pub(crate) struct ContextSlot(Arc<parking_lot::RwLock<Option<Arc<WgpuContext>>>>);
 
 impl ContextSlot {
+    /// A slot with the context `options` ask for, or an empty one and why there
+    /// is none.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn open(options: &WgpuOptions) -> (Self, Option<String>) {
+        let slot = Self::default();
+        let error = match WgpuContext::new(options) {
+            Ok(context) => {
+                slot.set(Arc::new(context));
+                None
+            }
+            Err(error) => {
+                log::error!("There is no GPU to draw with: {error:#}");
+                Some(format!("{error:#}"))
+            }
+        };
+        (slot, error)
+    }
+
     pub(crate) fn get(&self) -> Option<Arc<WgpuContext>> {
         self.0.read().clone()
     }
@@ -85,6 +103,34 @@ impl ContextSlot {
     pub(crate) fn set(&self, context: Arc<WgpuContext>) {
         *self.0.write() = Some(context);
     }
+}
+
+/// Why none of the adapters `found` can draw: what each of them lacks.
+#[cfg(not(target_family = "wasm"))]
+fn no_usable_gpu(
+    found: &[(wgpu::AdapterInfo, wgpu::Features)],
+    required: wgpu::Features,
+) -> anyhow::Error {
+    if found.is_empty() {
+        return anyhow::anyhow!("no graphics card was found");
+    }
+    let lacking: Vec<String> = (found.iter())
+        .map(|(info, features)| {
+            let missing: Vec<_> = (required - *features).iter_names().map(|(name, _)| name).collect();
+            let driver = format!("{} {}", info.driver, info.driver_info);
+            format!(
+                "{} ({:?}, driver {}) lacks {}",
+                info.name,
+                info.backend,
+                match driver.trim() {
+                    "" => "unknown",
+                    driver => driver,
+                },
+                missing.join(", ")
+            )
+        })
+        .collect();
+    anyhow::anyhow!("{}", lacking.join("; "))
 }
 
 pub struct WgpuContext {
@@ -217,6 +263,9 @@ impl WgpuContext {
             }
 
             let adapters = pollster::block_on(instance.enumerate_adapters(options.backends));
+            let found: Vec<_> = (adapters.iter())
+                .map(|adapter| (adapter.get_info(), adapter.features()))
+                .collect();
 
             // On macOS, some features are optional — prefer adapters that expose them
             // but do not require them, since Metal may not advertise them on all hardware.
@@ -247,12 +296,7 @@ impl WgpuContext {
                             adapter.features().contains(optional_features),
                         )
                     })
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "No adapter available with required features: {:?}",
-                            required_features
-                        )
-                    })?;
+                    .ok_or_else(|| no_usable_gpu(&found, required_features))?;
                 let device_features = if adapter.features().contains(optional_features) {
                     required_features | optional_features
                 } else {
@@ -288,12 +332,7 @@ impl WgpuContext {
                             type_rank,
                         )
                     })
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "No adapter available with required features: {:?}",
-                            required_features
-                        )
-                    })?;
+                    .ok_or_else(|| no_usable_gpu(&found, required_features))?;
                 (adapter, required_features)
             };
 
@@ -637,7 +676,45 @@ mod device_loss_tests {
 
 #[cfg(all(test, feature = "flamegraph"))]
 mod tests {
-    use super::{WgpuContext, WgpuOptions, texel_size};
+    use super::{ContextSlot, WgpuContext, WgpuOptions, texel_size};
+
+    #[test]
+    fn a_context_that_cannot_be_made_says_why() {
+        let (slot, error) = ContextSlot::open(&WgpuOptions {
+            backends: wgpu::Backends::empty(),
+            ..WgpuOptions::default()
+        });
+        assert!(slot.get().is_none());
+        assert_eq!(error.as_deref(), Some("no graphics card was found"));
+
+        // A device the host cannot make is a reason too.
+        let (slot, error) = ContextSlot::open(&WgpuOptions {
+            device_factory: Some(std::sync::Arc::new(|_, _| anyhow::bail!("the driver is broken"))),
+            ..WgpuOptions::default()
+        });
+        assert!(slot.get().is_none());
+        let error = error.expect("a reason");
+        // There is no card at all on some test machines.
+        assert!(
+            ["the driver is broken", "no graphics card was found"].contains(&error.as_str())
+                || error.contains(" lacks "),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_card_that_is_not_enough_is_named_with_what_it_lacks() {
+        let mut info = wgpu::AdapterInfo::new(wgpu::DeviceType::IntegratedGpu, wgpu::Backend::Vulkan);
+        info.name = "Old Card".into();
+        info.driver = "old driver".into();
+        info.driver_info = "1.2".into();
+        let required = wgpu::Features::PRIMITIVE_INDEX | wgpu::Features::TIMESTAMP_QUERY;
+        let error = super::no_usable_gpu(&[(info, wgpu::Features::TIMESTAMP_QUERY)], required);
+        assert_eq!(
+            error.to_string(),
+            "Old Card (Vulkan, driver old driver 1.2) lacks PRIMITIVE_INDEX"
+        );
+    }
 
     // `texture_memory_bytes`/atlas/surface-registry memory accounting all
     // ultimately reduce to `texel_size`, and that's the one piece testable

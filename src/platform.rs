@@ -74,6 +74,10 @@ pub(crate) fn current_platform(
 }
 
 pub(crate) trait Platform: 'static {
+    /// Why there is no GPU to draw windows with.
+    fn gpu_error(&self) -> Option<String> {
+        None
+    }
     fn background_executor(&self) -> BackgroundExecutor;
     fn foreground_executor(&self) -> ForegroundExecutor;
     fn text_system(&self) -> Arc<dyn PlatformTextSystem>;

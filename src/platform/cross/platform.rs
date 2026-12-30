@@ -147,6 +147,8 @@ pub(crate) struct CrossPlatform {
     foreground_executor: ForegroundExecutor,
     text_system: Arc<CosmicTextSystem>,
     wgpu_context: ContextSlot,
+    /// Why the slot was left empty at the start.
+    gpu_error: Option<String>,
     wgpu_options: WgpuOptions,
     main_rx: PriorityQueueReceiver<RunnableVariant>,
     event_loop: Cell<Option<winit::event_loop::EventLoop<CrossEvent>>>,
@@ -300,14 +302,16 @@ impl CrossPlatform {
     }
 
     fn new_impl(headless: bool, wgpu_options: WgpuOptions, locale: Option<String>) -> Result<Self> {
-        let wgpu_context = ContextSlot::default();
-        if !headless {
-            // On WASM, WgpuContext::new returns an error (needs async init).
-            // The slot stays empty; run() will fill it via spawn_local.
-            if let Ok(ctx) = WgpuContext::new(&wgpu_options) {
-                wgpu_context.set(Arc::new(ctx));
-            }
-        }
+        // On WASM the context needs an async init: the slot stays empty and
+        // run() fills it.
+        #[cfg(target_family = "wasm")]
+        let (wgpu_context, gpu_error) = (ContextSlot::default(), None);
+        #[cfg(not(target_family = "wasm"))]
+        let (wgpu_context, gpu_error) = if headless {
+            (ContextSlot::default(), None)
+        } else {
+            ContextSlot::open(&wgpu_options)
+        };
 
         let (main_tx, main_rx) = PriorityQueueReceiver::new();
         #[cfg(not(target_family = "wasm"))]
@@ -341,6 +345,7 @@ impl CrossPlatform {
             foreground_executor,
             text_system,
             wgpu_context,
+            gpu_error,
             wgpu_options,
             main_rx,
             event_loop: Cell::new(Some(event_loop)),
@@ -385,6 +390,10 @@ impl CrossPlatform {
 }
 
 impl Platform for CrossPlatform {
+    fn gpu_error(&self) -> Option<String> {
+        self.gpu_error.clone()
+    }
+
     fn background_executor(&self) -> BackgroundExecutor {
         self.background_executor.clone()
     }
