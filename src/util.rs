@@ -7,11 +7,7 @@ use std::{
     time::Duration,
 };
 
-#[cfg(not(target_family = "wasm"))]
 pub use util::*;
-
-#[cfg(target_family = "wasm")]
-pub use wasm_compat::*;
 
 /// Emit a panic in debug builds, otherwise log the error.
 /// Available at the crate root as `debug_panic!`.
@@ -24,113 +20,6 @@ macro_rules! debug_panic {
             log::error!( $($fmt_arg)* );
         }
     };
-}
-
-#[cfg(target_family = "wasm")]
-#[allow(missing_docs, dead_code)]
-mod wasm_compat {
-    pub mod arc_cow {
-        use std::sync::Arc;
-
-        pub enum ArcCow<'a, T: 'a> {
-            Borrowed(&'a T),
-            Owned(Arc<T>),
-        }
-
-        impl<'a, T> Clone for ArcCow<'a, T> {
-            fn clone(&self) -> Self {
-                match self {
-                    ArcCow::Borrowed(v) => ArcCow::Borrowed(v),
-                    ArcCow::Owned(v) => ArcCow::Owned(v.clone()),
-                }
-            }
-        }
-
-        impl<'a, T> std::ops::Deref for ArcCow<'a, T> {
-            type Target = T;
-            fn deref(&self) -> &T {
-                match self {
-                    ArcCow::Borrowed(v) => v,
-                    ArcCow::Owned(v) => v,
-                }
-            }
-        }
-    }
-
-    pub fn post_inc(x: &mut usize) -> usize {
-        let v = *x;
-        *x += 1;
-        v
-    }
-
-    pub trait ResultExt<T, E> {
-        fn log_err(self) -> std::option::Option<T>;
-    }
-
-    impl<T, E: std::fmt::Debug> ResultExt<T, E> for std::result::Result<T, E> {
-        fn log_err(self) -> std::option::Option<T> {
-            match self {
-                Ok(val) => Some(val),
-                Err(error) => {
-                    log::error!("{:?}", error);
-                    None
-                }
-            }
-        }
-    }
-
-    pub trait TryFutureExt: futures::Future + Sized {
-        fn log_tracked_err(
-            self,
-            location: std::panic::Location<'static>,
-        ) -> impl futures::Future<Output = Self::Output>;
-    }
-
-    impl<T, E: std::fmt::Debug, F: futures::Future<Output = std::result::Result<T, E>>> TryFutureExt
-        for F
-    {
-        fn log_tracked_err(
-            self,
-            location: std::panic::Location<'static>,
-        ) -> impl futures::Future<Output = Self::Output> {
-            let file: &'static str = location.file();
-            let line: u32 = location.line();
-            futures::FutureExt::map(self, move |result| {
-                result.map_err(|error| {
-                    log::error!("{}:{}: {:?}", file, line, error);
-                    error
-                })
-            })
-        }
-    }
-
-    pub struct Deferred<F: FnOnce()>(Option<F>);
-
-    impl<F: FnOnce()> Deferred<F> {
-        pub fn new(f: F) -> Self {
-            Self(Some(f))
-        }
-    }
-
-    impl<F: FnOnce()> Drop for Deferred<F> {
-        fn drop(&mut self) {
-            if let Some(f) = self.0.take() {
-                f();
-            }
-        }
-    }
-
-    pub fn measure<T>(label: &str, f: impl FnOnce() -> T) -> T {
-        let start = crate::time_ext::Instant::now();
-        let result = f();
-        let elapsed = start.elapsed();
-        log::info!("{} took {:?}", label, elapsed);
-        result
-    }
-
-    pub fn defer(f: impl FnOnce() + 'static) -> Deferred<impl FnOnce()> {
-        Deferred::new(f)
-    }
 }
 
 #[allow(missing_docs)]
