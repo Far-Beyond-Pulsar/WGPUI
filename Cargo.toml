@@ -151,7 +151,7 @@ util = { package = "gpui_util", version = "0.2.2" }
 usvg = { version = "0.47.0", default-features = false }
 
 [target.'cfg(not(any(target_family = "wasm", target_os = "macos")))'.dependencies]
-device_query = "2.1"
+device_query = "4.0"
 
 # Precision touchpad scrolling (DirectManipulation) and the background
 # executor's high-resolution timers.
