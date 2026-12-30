@@ -79,7 +79,7 @@ seahash = "4.1"
 serde = { version = "1.0.221", features = ["derive", "rc"] }
 serde_json = { version = "1.0.144", features = ["preserve_order", "raw_value"] }
 slotmap = "1.0.6"
-smallvec = { version = "1.6", features = ["union"] }
+smallvec = { version = "1.6", features = ["const_new", "union"] }
 smol_str = "0.3.6"
 spin = "0.10.0"
 stacksafe = "1.0"
