@@ -1815,6 +1815,7 @@ dependencies = [
  "gpui_collections",
  "gpui_refineable",
  "gpui_sum_tree",
+ "gpui_util",
  "image",
  "inventory",
  "itertools",
@@ -1941,6 +1942,18 @@ dependencies = [
  "arrayvec",
  "log",
  "rayon",
+]
+
+[[package]]
+name = "gpui_util"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a095d367b36e56d5923ca5fbae008dc35a9b59d18469e00b5847a1a1ca5d90aa"
+dependencies = [
+ "anyhow",
+ "log",
+ "rustc-hash 2.1.1",
+ "which",
 ]
 
 [[package]]
@@ -6038,6 +6051,15 @@ dependencies = [
  "raw-window-handle",
  "static_assertions",
  "web-sys",
+]
+
+[[package]]
+name = "which"
+version = "8.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02dcfab1bfc27ac683a5d3575510a6790986484b7ff56ccfc0aece0ec490f7db"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

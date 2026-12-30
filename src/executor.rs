@@ -5,7 +5,7 @@ use parking_lot::{Condvar, Mutex};
 #[cfg(not(target_family = "wasm"))]
 use smol::prelude::*;
 use std::{
-    fmt::Debug,
+    fmt::{Debug, Display},
     marker::PhantomData,
     mem::{self, ManuallyDrop},
     num::NonZeroUsize,
@@ -132,7 +132,7 @@ impl<T> Task<T> {
 impl<E, T> Task<Result<T, E>>
 where
     T: 'static,
-    E: 'static + Debug,
+    E: 'static + Display,
 {
     /// Run the task to completion in the background and log any
     /// errors that occur.

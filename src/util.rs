@@ -7,11 +7,7 @@ use std::{
     time::Duration,
 };
 
-#[allow(missing_docs)]
-pub mod arc_cow;
-#[allow(missing_docs)]
-mod helpers;
-pub use helpers::*;
+pub use util::*;
 
 /// Emit a panic in debug builds, otherwise log the error.
 /// Available at the crate root as `debug_panic!`.
