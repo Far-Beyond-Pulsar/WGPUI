@@ -19,7 +19,7 @@ struct TripleBuffer {
     views: [wgpu::TextureView; 3],
 
     // Resizing can finish before the producer has drawn at the new size.
-    // Keep only the last composited view across any number of resizes.
+    // Keep only the newest finished view across any number of resizes.
     previous_display: Option<wgpu::TextureView>,
 
     // Packed state: 2 bits each for rendering/ready/display indices.
@@ -314,9 +314,12 @@ impl SurfaceRegistry {
 
             // Now safe to recreate textures
             let mut new_tb = Self::create_triple_buffer(device, width, height, tb.format);
-            if tb.previous_display.is_some()
-                || tb.last_composited_generation.load(Ordering::Acquire) != 0
-            {
+            let composited = tb.last_composited_generation.load(Ordering::Acquire);
+            if Self::should_composite_swap(tb.frame_generation.load(Ordering::Acquire), composited) {
+                // A producer that draws only on a change draws this frame once.
+                let (_, ready, _) = TripleBuffer::unpack_state(tb.state.load(Ordering::Acquire));
+                new_tb.previous_display = Some(tb.views[ready as usize].clone());
+            } else if tb.previous_display.is_some() || composited != 0 {
                 new_tb.previous_display = Some(tb.display_view().clone());
             }
             new_tb.color_conversion = tb.color_conversion;
@@ -622,6 +625,23 @@ mod flamegraph_tests {
         let replacement = registry.front_view(id).expect("resized view");
         assert_ne!(replacement, original);
         assert_eq!(replacement.texture().width(), 6);
+    }
+
+    #[test]
+    fn resize_keeps_a_frame_that_was_not_composited_yet() {
+        let Some((device, queue)) = create_headless_device() else {
+            eprintln!("skipping resize display test: no wgpu adapter available");
+            return;
+        };
+        let registry = SurfaceRegistry::new();
+        let id = registry.create(&device, 4, 4, wgpu::TextureFormat::Rgba8Unorm);
+        let drawn = registry.back_view(id).expect("rendering view");
+        registry.swap_rendering_ready(id, queue.submit([]));
+        assert!(registry.resize(&device, id, 8, 8));
+        assert!(
+            registry.front_view(id).as_ref() == Some(&drawn),
+            "the frame was lost in the resize"
+        );
     }
 
     /// Regression test for the exact bug class `render_context.rs`'s fixed

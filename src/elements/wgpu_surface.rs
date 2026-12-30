@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use futures::channel::oneshot;
 use refineable::Refineable as _;
 
 use crate::{
@@ -38,8 +39,19 @@ struct WgpuSurfaceHandleInner {
     pending_resize: Mutex<Option<(u32, u32)>>,
     deferred_resize: Mutex<Option<(u32, u32)>>,
     is_resizing: AtomicBool,
+    /// The views to paint again once the running resize ends.
+    resize_waiters: Mutex<Vec<(EntityId, oneshot::Sender<()>)>>,
     format: wgpu::TextureFormat,
     color_conversion: SurfaceColorConversion,
+}
+
+impl WgpuSurfaceHandleInner {
+    fn wake_resize_waiters(&self) {
+        for (_, waiter) in self.resize_waiters.lock().unwrap().drain(..) {
+            // A closed window no longer waits.
+            waiter.send(()).ok();
+        }
+    }
 }
 
 impl Drop for WgpuSurfaceHandleInner {
@@ -108,6 +120,7 @@ impl WgpuSurfaceHandle {
                 pending_resize: Mutex::new(None),
                 deferred_resize: Mutex::new(None),
                 is_resizing: AtomicBool::new(false),
+                resize_waiters: Mutex::new(Vec::new()),
                 format,
                 color_conversion,
             }),
@@ -392,6 +405,7 @@ impl WgpuSurfaceHandle {
     pub fn request_resize(&self, width: u32, height: u32) {
         let current_size = self.size();
         if current_size == (width, height) {
+            self.inner.wake_resize_waiters();
             return;
         }
 
@@ -433,6 +447,7 @@ impl WgpuSurfaceHandle {
                                     continue;
                                 }
                             }
+                            inner.wake_resize_waiters();
                             break;
                         }
                     };
@@ -456,9 +471,33 @@ impl WgpuSurfaceHandle {
                     *size = (width, height);
                 }
                 inner.is_resizing.store(false, Ordering::Release);
+                inner.wake_resize_waiters();
             }
         }
     }
+}
+
+/// Paint `view` again once the resize about to be requested on `handle` ends.
+/// The new buffers are blank, and a view that draws only when it renders would
+/// not draw into them by itself.
+fn repaint_when_resized(handle: &WgpuSurfaceHandle, view: EntityId, window: &Window, cx: &App) {
+    let resized = {
+        let mut waiters = handle.inner.resize_waiters.lock().unwrap();
+        if waiters.iter().any(|(waiting, _)| *waiting == view) {
+            return;
+        }
+        let (sender, receiver) = oneshot::channel();
+        waiters.push((view, sender));
+        receiver
+    };
+    window
+        .spawn(cx, async move |cx| {
+            // Neither a dropped surface nor a closed window has anything to paint.
+            if resized.await.is_ok() {
+                cx.update(|_, cx| cx.notify(view)).ok();
+            }
+        })
+        .detach();
 }
 
 /// Paint `view` again once nothing holds back `handle`'s deferred resize: the
@@ -560,7 +599,7 @@ impl Element for WgpuSurface {
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Self::PrepaintState {
         if self.mirror {
             return;
@@ -591,6 +630,7 @@ impl Element for WgpuSurface {
             // A size put off earlier is older than the element's own.
             self.handle.take_deferred_resize();
             if resized {
+                repaint_when_resized(&self.handle, window.current_view(), window, cx);
                 self.handle.request_resize(pixel_w, pixel_h);
                 if let Some(cb) = &self.on_resize {
                     cb(pixel_w, pixel_h, &self.handle);
@@ -835,5 +875,53 @@ mod resize_tests {
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
         wait_for_size(&surface, small_pixels);
+    }
+
+    /// Draws into its surface only when rendered, as an asset viewer does.
+    struct DrawsWhenRendered {
+        surface: WgpuSurfaceHandle,
+        drawn_at: Option<(u32, u32)>,
+    }
+
+    impl Render for DrawsWhenRendered {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.drawn_at = Some(self.surface.size());
+            self.surface.swap_buffers();
+            super::wgpu_surface(self.surface.clone()).size_full()
+        }
+    }
+
+    #[crate::test]
+    fn a_view_paints_again_once_its_surface_was_resized(cx: &mut TestAppContext) {
+        let (root, cx) = cx.add_window_view(|_, _| Root::default());
+        if !cx.update(|window, _| window.use_test_gpu_device()) {
+            return; // No GPU adapter here.
+        }
+        let surface = cx.update(|window, _| {
+            window
+                .create_wgpu_surface(64, 64, wgpu::TextureFormat::Rgba8UnormSrgb)
+                .expect("a surface on the test device")
+        });
+        drop(root);
+        let shown = surface.clone();
+        let (view, cx) = cx.add_window_view(|_, _| DrawsWhenRendered {
+            surface: shown,
+            drawn_at: None,
+        });
+        cx.run_until_parked();
+        let started = std::time::Instant::now();
+        while surface.is_resize_pending() && started.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_ne!(surface.size(), (64, 64), "the element resizes the surface");
+        for _ in 0..3 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            view.read_with(cx, |view, _| view.drawn_at),
+            Some(surface.size()),
+            "nothing drew into the resized surface, so it stays empty"
+        );
     }
 }
