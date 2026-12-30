@@ -11715,6 +11715,57 @@ mod test {
         );
     }
 
+    /// A view that gets its content in the first draw that shows it (a surface
+    /// it needs the window for) asks for the frame that shows the content.
+    #[gpui::test]
+    fn notify_during_a_views_first_draw_schedules_a_follow_up_frame(cx: &mut TestAppContext) {
+        struct Opened {
+            content: bool,
+            shown: bool,
+        }
+        impl crate::Render for Opened {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl crate::IntoElement {
+                self.shown = self.content;
+                let this = cx.weak_entity();
+                crate::div().size_full().on_frame(move |_, _, cx| {
+                    this.update(cx, |this, cx| {
+                        if !this.content {
+                            this.content = true;
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                })
+            }
+        }
+        #[derive(Default)]
+        struct Tabs(Option<crate::Entity<Opened>>);
+        impl crate::Render for Tabs {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl crate::IntoElement {
+                crate::div().size_full().children(self.0.clone().map(|tab| {
+                    crate::AnyView::from(tab).cached(crate::StyleRefinement::default().size_full())
+                }))
+            }
+        }
+        let window = cx.open_window(size(px(800.), px(600.)), |_, _| Tabs::default());
+        cx.run_until_parked();
+        let tab = cx.new(|_| Opened {
+            content: false,
+            shown: false,
+        });
+        window
+            .update(cx, |tabs, _, cx| {
+                tabs.0 = Some(tab.clone());
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            tab.read_with(cx, |tab, _| tab.shown),
+            "the notify was lost: the window did not track the view yet"
+        );
+    }
+
     /// Deduplication: a view that notifies the same entity many times inside a
     /// single draw must cost one observer call and one follow-up frame, not N.
     #[gpui::test]
