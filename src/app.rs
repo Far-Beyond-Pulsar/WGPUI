@@ -1051,6 +1051,16 @@ impl App {
                     windows.remove(&window_handle.id);
                 });
         }
+        // An entity shown for the first time was not tracked while this draw ran,
+        // so a notify from inside it reached its observers but no window.
+        let notified_unseen: Vec<EntityId> = entities
+            .difference(&tracked_entities)
+            .filter(|entity| self.pending_notifications.contains(entity))
+            .copied()
+            .collect();
+        for entity in notified_unseen {
+            invalidator.invalidate(InvalidationRequest::entity(entity), self);
+        }
         for entity in entities.iter() {
             self.window_invalidators_by_entity
                 .entry(*entity)
