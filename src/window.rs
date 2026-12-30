@@ -1217,6 +1217,13 @@ impl FocusHandle {
         self.id.contains(other.id, window)
     }
 
+    /// The handle of the nearest focusable element around this one in the most recently rendered frame.
+    pub fn enclosing(&self, window: &Window) -> Option<FocusHandle> {
+        let path = window.rendered_frame.dispatch_tree.focus_path(self.id);
+        let (_, around) = path.split_last()?;
+        Self::for_id(*around.last()?, &self.handles)
+    }
+
     /// Dispatch an action on the element that rendered this focus handle
     pub fn dispatch_action(&self, action: &dyn Action, window: &mut Window, cx: &mut App) {
         if let Some(node_id) = window
