@@ -145,6 +145,13 @@ impl CrossWindow {
         }))
     }
 
+    /// Draw this window with `context` instead, before it has a renderer.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn use_context(&self, context: Arc<WgpuContext>) {
+        *self.0.wgpu_context.borrow_mut() = context.clone();
+        self.0.sprite_atlas.reset(context);
+    }
+
     #[cfg(target_os = "macos")]
     fn perform_macos_titlebar_double_click(window: &winit::window::Window) {
         use objc2::{

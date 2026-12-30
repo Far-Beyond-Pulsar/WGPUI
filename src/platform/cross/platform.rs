@@ -18,6 +18,23 @@ use crate::{
 #[cfg(target_os = "macos")]
 use winit::platform::macos::WindowAttributesExtMacOS;
 
+/// The context to use instead of `context`, whose GPU cannot present to
+/// `window`. `None` if it can, or if no GPU that can was found.
+#[cfg(not(target_family = "wasm"))]
+fn presentable_context(
+    context: &WgpuContext,
+    options: &WgpuOptions,
+    window: &winit::window::Window,
+) -> Option<std::sync::Arc<WgpuContext>> {
+    match context.presenting_to(options, window) {
+        Ok(replacement) => replacement.map(std::sync::Arc::new),
+        Err(error) => {
+            log::error!("No GPU can present to the window: {error:#}");
+            None
+        }
+    }
+}
+
 fn device_button_to_gpui(button: u32) -> Option<MouseButton> {
     match button {
         0 => Some(MouseButton::Left),
@@ -716,6 +733,17 @@ impl Platform for CrossPlatform {
             window.0.accessibility.replace(Some(accesskit_winit::Adapter::with_event_loop_proxy(
                 event_loop, &winit_window, self.event_loop_proxy.clone(),
             )));
+            // The GPU was chosen before there was a window to present to. Only
+            // the first window can move everything to another one.
+            #[cfg(not(target_family = "wasm"))]
+            if app_state.windows.is_empty()
+                && let Some(context) = self.wgpu_context.get()
+                && let Some(replacement) =
+                    presentable_context(&context, &self.wgpu_options, &winit_window)
+            {
+                self.wgpu_context.set(replacement.clone());
+                window.use_context(replacement);
+            }
             window.initialize(winit_window)?;
             app_state.windows.insert(window_id, window.clone());
             app_state.window_handles.insert(window_id, handle);
@@ -1198,6 +1226,12 @@ impl AppState {
                 return;
             }
         };
+        // The new one was chosen without a window too.
+        let context = (self.windows.values().next())
+            .and_then(|window| {
+                presentable_context(&context, &self.wgpu_options, window.window())
+            })
+            .unwrap_or(context);
         log::info!(
             "GPU device replaced; rebuilding {} window(s) on it",
             self.windows.len()
