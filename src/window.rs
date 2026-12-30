@@ -514,6 +514,10 @@ impl InvalidationRequest {
     }
 }
 
+/// How many draws in a row may be asked for by views notified inside their first
+/// draw: enough for views that appear inside each other one draw at a time.
+const MAX_FIRST_DRAW_FOLLOW_UPS: u32 = 4;
+
 struct WindowInvalidatorInner {
     pub dirty: bool,
     pub draw_phase: DrawPhase,
@@ -556,6 +560,8 @@ struct WindowInvalidatorInner {
     /// Consecutive flushes that had something to apply. Only used to decide
     /// whether to emit the loop warning.
     consecutive_deferred_draws: u32,
+    /// Consecutive draws that a view notified inside its first draw asked for.
+    first_draw_follow_ups: u32,
     warned_about_deferred_loop: bool,
 }
 
@@ -631,6 +637,7 @@ impl WindowInvalidator {
                 window_axes: Invalidation::empty(),
                 deferred_window_axes: Invalidation::empty(),
                 consecutive_deferred_draws: 0,
+                first_draw_follow_ups: 0,
                 warned_about_deferred_loop: false,
             })),
         }
@@ -746,6 +753,21 @@ impl WindowInvalidator {
             }
             false
         }
+    }
+
+    /// Whether a view `notified` inside its first draw may have another draw.
+    ///
+    /// A view that makes a new child in every render gives each draw such a
+    /// first draw. They may follow each other only a few times, or the window
+    /// would draw without end. The next draw asked for elsewhere starts over.
+    pub fn may_follow_first_draw(&self, notified: bool) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        if !notified || inner.first_draw_follow_ups >= MAX_FIRST_DRAW_FOLLOW_UPS {
+            inner.first_draw_follow_ups = 0;
+            return false;
+        }
+        inner.first_draw_follow_ups += 1;
+        true
     }
 
     /// Apply everything [`Self::invalidate`] deferred while a draw was in
@@ -11771,6 +11793,67 @@ mod test {
             tab.read_with(cx, |tab, _| tab.shown),
             "the notify was lost: the window did not track the view yet"
         );
+    }
+
+    /// Makes a new child in every render, as no view should.
+    struct Remaker {
+        notify_in_draw: bool,
+        renders: usize,
+    }
+
+    struct Remade {
+        notify_in_draw: bool,
+    }
+
+    impl crate::Render for Remade {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl crate::IntoElement {
+            let this = cx.weak_entity();
+            crate::div().size_full().on_frame(move |_, _, cx| {
+                this.update(cx, |this, cx| {
+                    if this.notify_in_draw {
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+        }
+    }
+
+    impl crate::Render for Remaker {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl crate::IntoElement {
+            self.renders += 1;
+            // Fails the test instead of hanging it.
+            assert!(self.renders < 50, "the window draws without end");
+            let notify_in_draw = self.notify_in_draw;
+            let child = cx.new(|_| Remade { notify_in_draw });
+            child.update(cx, |_, cx| cx.notify());
+            crate::div().size_full().child(child)
+        }
+    }
+
+    fn renders_after_a_notify(cx: &mut TestAppContext, notify_in_draw: bool) -> usize {
+        let window = cx.open_window(size(px(800.), px(600.)), |_, _| Remaker {
+            notify_in_draw,
+            renders: 0,
+        });
+        cx.run_until_parked();
+        let before = window.update(cx, |view, _, cx| {
+            cx.notify();
+            view.renders
+        });
+        cx.run_until_parked();
+        window.update(cx, |view, _, _| view.renders).unwrap() - before.unwrap()
+    }
+
+    #[gpui::test]
+    fn a_child_notified_before_it_is_drawn_asks_for_no_frame(cx: &mut TestAppContext) {
+        assert_eq!(renders_after_a_notify(cx, false), 1);
+    }
+
+    #[gpui::test]
+    fn a_child_made_in_every_render_does_not_draw_without_end(cx: &mut TestAppContext) {
+        let limit = super::MAX_FIRST_DRAW_FOLLOW_UPS as usize;
+        assert_eq!(renders_after_a_notify(cx, true), 1 + limit);
     }
 
     /// Deduplication: a view that notifies the same entity many times inside a

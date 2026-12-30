@@ -696,6 +696,11 @@ pub struct App {
 
     // below is plain data, the drop order is insignificant here
     pub(crate) pending_notifications: FxHashSet<EntityId>,
+    /// The views the draw in progress has reached.
+    pub(crate) views_in_draw: FxHashSet<EntityId>,
+    /// The views among [`Self::views_in_draw`] that were notified after it
+    /// reached them, while no window tracked them yet.
+    notified_in_first_draw: FxHashSet<EntityId>,
     pub(crate) pending_global_notifications: FxHashSet<TypeId>,
     pub(crate) restart_path: Option<PathBuf>,
     pub(crate) layout_id_buffer: Vec<LayoutId>, // We recycle this memory across layout requests.
@@ -777,6 +782,8 @@ impl App {
                 global_action_listeners: FxHashMap::default(),
                 pending_effects: VecDeque::new(),
                 pending_notifications: FxHashSet::default(),
+                views_in_draw: FxHashSet::default(),
+                notified_in_first_draw: FxHashSet::default(),
                 pending_global_notifications: FxHashSet::default(),
                 observers: SubscriberSet::new(),
                 tracked_entities: FxHashMap::default(),
@@ -1038,6 +1045,17 @@ impl App {
             self.current_window_by_entity
                 .insert(*entity, window_handle.id);
         }
+        // A view shown for the first time was not tracked while this draw ran, so a
+        // notify from inside it reached its observers but no window. One notified
+        // before the draw reached it (while it was set up) was drawn as it now is.
+        self.views_in_draw.clear();
+        let mut notified = mem::take(&mut self.notified_in_first_draw);
+        notified.retain(|view| entities.contains(view) && !tracked_entities.contains(view));
+        if invalidator.may_follow_first_draw(!notified.is_empty()) {
+            for view in notified {
+                invalidator.invalidate(InvalidationRequest::entity(view), self);
+            }
+        }
         // Most frames access what the last one did.
         if tracked_entities == *entities {
             self.tracked_entities
@@ -1050,16 +1068,6 @@ impl App {
                 .and_modify(|windows| {
                     windows.remove(&window_handle.id);
                 });
-        }
-        // An entity shown for the first time was not tracked while this draw ran,
-        // so a notify from inside it reached its observers but no window.
-        let notified_unseen: Vec<EntityId> = entities
-            .difference(&tracked_entities)
-            .filter(|entity| self.pending_notifications.contains(entity))
-            .copied()
-            .collect();
-        for entity in notified_unseen {
-            invalidator.invalidate(InvalidationRequest::entity(entity), self);
         }
         for entity in entities.iter() {
             self.window_invalidators_by_entity
@@ -2538,6 +2546,9 @@ impl App {
             // than logged. A rising count while the UI looks stale means
             // tracking, not invalidation, is what is broken.
             crate::render_stats::count("notify: no window tracking entity");
+            if self.views_in_draw.contains(&entity_id) {
+                self.notified_in_first_draw.insert(entity_id);
+            }
             if self.pending_notifications.insert(entity_id) {
                 self.pending_effects
                     .push_back(Effect::Notify { emitter: entity_id });

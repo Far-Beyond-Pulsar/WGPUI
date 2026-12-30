@@ -120,6 +120,7 @@ impl<V: Render> Element for Entity<V> {
         cx: &mut App,
     ) {
         window.set_view_id(self.entity_id());
+        cx.views_in_draw.insert(self.entity_id());
         window.with_rendered_view(self.entity_id(), |window| element.prepaint(window, cx));
     }
 
@@ -441,6 +442,7 @@ impl Element for AnyView {
         cx: &mut App,
     ) -> Option<AnyElement> {
         window.set_view_id(self.entity_id());
+        cx.views_in_draw.insert(self.entity_id());
         window.with_rendered_view(self.entity_id(), |window| {
             if let Some(mut element) = element.take() {
                 element.prepaint(window, cx);
