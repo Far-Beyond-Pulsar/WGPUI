@@ -198,6 +198,12 @@ impl Application {
         ))
     }
 
+    /// Why this app has no GPU to draw with, when it has none: its windows would
+    /// not open. A host asks before [`Self::run`], to tell the person.
+    pub fn gpu_error(&self) -> Option<String> {
+        self.0.borrow().platform.gpu_error()
+    }
+
     /// Assign
     pub fn with_assets(self, asset_source: impl AssetSource) -> Self {
         let mut context_lock = self.0.borrow_mut();
