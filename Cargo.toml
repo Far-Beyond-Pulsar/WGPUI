@@ -90,7 +90,6 @@ thiserror = "2.0.12"
 unicode-segmentation = "1.10"
 unicode-script = "0.5"
 sys-locale = "0.3"
-util_macros = { package = "gpui_util_macros", version = "0.2.2" }
 uuid = { version = "1.23.2", features = ["v4", "v5", "v7", "serde", "js"] }
 waker-fn = "1.2.0"
 ordered-float = "5.3.0"
@@ -147,7 +146,6 @@ resvg = { version = "0.47.0", default-features = false, features = [
 ] }
 rfd = "0.17.2"
 smol = "2.0"
-util = { package = "gpui_util", version = "0.2.2" }
 usvg = { version = "0.47.0", default-features = false }
 
 [target.'cfg(not(any(target_family = "wasm", target_os = "macos")))'.dependencies]
