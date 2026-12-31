@@ -4,6 +4,7 @@ use std::{
     marker::PhantomData,
     mem,
     ops::{Deref, DerefMut},
+    panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::Arc,
@@ -957,6 +958,25 @@ impl App {
         result
     }
 
+    /// Run `work`, returning its panic instead of letting it unwind further.
+    ///
+    /// For building something the app can do without, such as an optional
+    /// panel. Entities and globals being updated inside `work` are put back,
+    /// possibly half changed, so later reads of them still work. The panic
+    /// hook still runs, so the panic is reported as usual.
+    pub fn catch_panic<R>(&mut self, work: impl FnOnce(&mut Self) -> R) -> std::thread::Result<R> {
+        let pending_updates = self.pending_updates;
+        let windows_updating = self.window_update_stack.len();
+        let flushing_effects = self.flushing_effects;
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| work(self)));
+        if result.is_err() {
+            self.pending_updates = pending_updates;
+            self.window_update_stack.truncate(windows_updating);
+            self.flushing_effects = flushing_effects;
+        }
+        result
+    }
+
     pub(crate) fn start_update(&mut self) {
         self.pending_updates += 1;
     }
@@ -1723,7 +1743,11 @@ impl App {
             let root_view = window.root.clone().unwrap();
 
             cx.window_update_stack.push(window.handle.id);
-            let result = update(root_view, &mut window, cx);
+            // The window is off the list while it updates; a caught panic
+            // further out must not lose it.
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                update(root_view, &mut window, cx)
+            }));
             fn trail(id: WindowId, window: Box<Window>, cx: &mut App) -> Option<()> {
                 cx.window_update_stack.pop();
 
@@ -1770,6 +1794,7 @@ impl App {
 
             Some(result)
         })
+        .map(|result| result.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
         .context("window not found")
     }
 
@@ -2665,12 +2690,14 @@ impl AppContext for App {
     ) -> R {
         self.update(|cx| {
             let mut entity = cx.entities.lease(handle);
-            let result = update(
-                &mut entity,
-                &mut Context::new_context(cx, handle.downgrade()),
-            );
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                update(
+                    &mut entity,
+                    &mut Context::new_context(cx, handle.downgrade()),
+                )
+            }));
             cx.entities.end_lease(entity);
-            result
+            result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         })
     }
 
@@ -2968,7 +2995,49 @@ impl<'a, T> Drop for GpuiBorrow<'a, T> {
 mod test {
     use std::{cell::RefCell, rc::Rc};
 
-    use crate::{AppContext, TestAppContext};
+    use crate::{AppContext, BorrowAppContext, Global, TestAppContext};
+
+    #[test]
+    fn a_caught_panic_leaves_the_app_usable() {
+        struct Count(u32);
+        impl Global for Count {}
+
+        let cx = TestAppContext::single();
+        let state = cx.update(|cx| {
+            cx.set_global(Count(1));
+            cx.new(|_| 1u32)
+        });
+        let observed = Rc::new(RefCell::new(0));
+        cx.update(|cx| {
+            let observed = observed.clone();
+            cx.observe(&state, move |_, _| *observed.borrow_mut() += 1)
+                .detach();
+        });
+
+        cx.update(|cx| {
+            let result = cx.catch_panic(|cx| {
+                cx.new(|cx| {
+                    cx.update_global::<Count, _>(|_, cx| {
+                        state.update(cx, |value, _| {
+                            *value = 2;
+                            panic!("a panel that cannot be built");
+                        })
+                    })
+                })
+            });
+            assert!(result.map(|_: crate::Entity<()>| ()).is_err());
+        });
+
+        // The entity and the global were put back, and effects still flush.
+        cx.update(|cx| {
+            state.update(cx, |value, cx| {
+                assert_eq!(*value, 2);
+                cx.notify();
+            });
+            assert_eq!(cx.global::<Count>().0, 1);
+        });
+        assert_eq!(*observed.borrow(), 1);
+    }
 
     #[test]
     fn test_gpui_borrow() {
