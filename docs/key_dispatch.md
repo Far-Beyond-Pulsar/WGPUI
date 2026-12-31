@@ -10,10 +10,12 @@ Actions are similar to framework-level events like `MouseDown`, `KeyDown`, etc, 
 
 ```rust
 mod menu {
-    #[gpui::action]
+    #[derive(Clone, PartialEq, Default, gpui::Action)]
+    #[action(namespace = menu)]
     struct MoveUp;
 
-    #[gpui::action]
+    #[derive(Clone, PartialEq, Default, gpui::Action)]
+    #[action(namespace = menu)]
     struct MoveDown;
 }
 ```
@@ -22,7 +24,7 @@ Actions are frequently unit structs, for which we have a macro. The above could 
 
 ```rust
 mod menu {
-    actions!(gpui, [MoveUp, MoveDown]);
+    actions!(menu, [MoveUp, MoveDown]);
 }
 ```
 
@@ -30,7 +32,8 @@ Actions can also be more complex types:
 
 ```rust
 mod menu {
-    #[gpui::action]
+    #[derive(Clone, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
+    #[action(namespace = menu)]
     struct Move {
         direction: Direction,
         select: bool,
@@ -44,12 +47,12 @@ To bind actions, chain `on_action` on to your element:
 impl Render for Menu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .on_action(|this: &mut Menu, move: &MoveUp, window: &mut Window, cx: &mut Context<Menu>| {
+            .on_action(cx.listener(|this: &mut Menu, _: &MoveUp, window, cx| {
                 // ...
-            })
-            .on_action(|this, move: &MoveDown, cx| {
+            }))
+            .on_action(cx.listener(|this: &mut Menu, _: &MoveDown, window, cx| {
                 // ...
-            })
+            }))
             .children(unimplemented!())
     }
 }
@@ -62,12 +65,12 @@ impl Render for Menu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .key_context("menu")
-            .on_action(|this: &mut Menu, move: &MoveUp, window: &mut Window, cx: &mut Context<Menu>| {
+            .on_action(cx.listener(|this: &mut Menu, _: &MoveUp, window, cx| {
                 // ...
-            })
-            .on_action(|this, move: &MoveDown, cx| {
+            }))
+            .on_action(cx.listener(|this: &mut Menu, _: &MoveDown, window, cx| {
                 // ...
-            })
+            }))
             .children(unimplemented!())
     }
 }
