@@ -67,7 +67,7 @@ lyon = "1.0"
 parking_lot = "0.12.1"
 pathfinder_geometry = "0.5"
 pin-project = "1.1.10"
-pollster = "0.4.0"
+pollster = "1.0.0"
 # Default features provide only the proc-macros (`scope!`/`function` compile
 # to nothing until a backend like `profile-tracy` is activated).
 profiling = "1"
@@ -145,7 +145,7 @@ resvg = { version = "0.47.0", default-features = false, features = [
     "system-fonts",
     "memmap-fonts",
 ] }
-rfd = "0.17.2"
+rfd = "0.18.0"
 smol = "2.0"
 usvg = { version = "0.47.0", default-features = false }
 

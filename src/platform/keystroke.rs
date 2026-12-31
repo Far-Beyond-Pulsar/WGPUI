@@ -442,6 +442,17 @@ impl std::fmt::Display for KeybindingKeystroke {
     }
 }
 
+/// The physical modifier keys that are down, by the side of the keyboard they
+/// are on: `left.shift` is the left Shift key, `right.control` the right Ctrl.
+/// The function key has no side and is in neither.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+pub struct ModifierSides {
+    /// The keys on the left.
+    pub left: Modifiers,
+    /// The keys on the right.
+    pub right: Modifiers,
+}
+
 /// The state of the modifier keys at some point in time
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default, Serialize, Deserialize, Hash, JsonSchema)]
 pub struct Modifiers {
