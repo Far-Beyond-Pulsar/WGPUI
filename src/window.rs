@@ -3056,9 +3056,14 @@ impl Window {
     /// The other is `nested_view_cache_suppressed`, which is about where the
     /// element walk is rather than about what changed.
     pub(crate) fn view_cache_available(&self) -> bool {
+        !self.nested_view_cache_suppressed && !self.replay_invalidated()
+    }
+
+    /// Whether this frame's window-scope invalidation makes everything
+    /// recorded in an earlier one stale.
+    pub(crate) fn replay_invalidated(&self) -> bool {
         const REPLAY_INVALIDATING: Invalidation = Invalidation::LAYOUT.union(Invalidation::HIT);
-        !self.nested_view_cache_suppressed
-            && !self.window_invalidation.intersects(REPLAY_INVALIDATING)
+        self.window_invalidation.intersects(REPLAY_INVALIDATING)
     }
 
     pub(crate) fn dispatch_accessibility_action(
@@ -14368,6 +14373,27 @@ mod test {
             address_after_first_frame,
             "a real change to the reconciled child's own style must still repaint it, \
              recording a freshly allocated ElementInstance entry"
+        );
+    }
+
+    /// `Window::refresh` says everything recorded is stale: a theme changed,
+    /// or the atlas the recorded sprites name was replaced. An instance must
+    /// not replay its record past it.
+    #[gpui::test]
+    fn a_window_refresh_rebuilds_an_unchanged_instance(cx: &mut TestAppContext) {
+        if layers_off() || instances_off() {
+            return;
+        }
+        let window = instance_view_window(cx);
+        let address_after_first_frame = the_instance_diff_key_address(window, cx);
+
+        window.update(cx, |_, window, _| window.refresh()).unwrap();
+        cx.run_until_parked();
+
+        assert_ne!(
+            the_instance_diff_key_address(window, cx),
+            address_after_first_frame,
+            "a refresh must repaint the child, not replay what it painted before"
         );
     }
 

@@ -2566,6 +2566,11 @@ fn prepaint_reconciled_child(
 
         let mut reject_reason = RejectReason::NoRetainedInstance;
         let reusable = new_diff_key.as_ref().and_then(|new_key| {
+            // A window-scope refresh discards every record, as it does a cached
+            // view's: what one holds (atlas tiles, theme colors) may be gone.
+            if window.replay_invalidated() {
+                return None;
+            }
             let retained = window
                 .layers
                 .get(&layer_key)
