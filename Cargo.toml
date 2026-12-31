@@ -145,7 +145,7 @@ resvg = { version = "0.47.0", default-features = false, features = [
     "system-fonts",
     "memmap-fonts",
 ] }
-rfd = "0.17.2"
+rfd = "0.18.0"
 smol = "2.0"
 usvg = { version = "0.47.0", default-features = false }
 
