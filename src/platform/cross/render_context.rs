@@ -118,19 +118,66 @@ fn no_usable_gpu(
         .map(|(info, features)| {
             let missing: Vec<_> = (required - *features).iter_names().map(|(name, _)| name).collect();
             let driver = format!("{} {}", info.driver, info.driver_info);
+            let problem = if missing.is_empty() {
+                "cannot present to the window".to_owned()
+            } else {
+                format!("lacks {}", missing.join(", "))
+            };
             format!(
-                "{} ({:?}, driver {}) lacks {}",
+                "{} ({:?}, driver {}) {problem}",
                 info.name,
                 info.backend,
                 match driver.trim() {
                     "" => "unknown",
                     driver => driver,
                 },
-                missing.join(", ")
             )
         })
         .collect();
     anyhow::anyhow!("{}", lacking.join("; "))
+}
+
+/// What the adapter ranking knows about one adapter.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Copy)]
+struct AdapterCandidate {
+    backend: wgpu::Backend,
+    device_type: wgpu::DeviceType,
+    /// Has every required feature.
+    capable: bool,
+    /// Can present to the window; true while there is no window to ask about.
+    presents: bool,
+    /// Has the features that are wanted and not required.
+    has_optional: bool,
+}
+
+/// The adapter to draw with, as an index into `candidates`: one that is
+/// capable and presents, on a preferred backend if there is one, then the
+/// kind of GPU `power_preference` asks for.
+#[cfg(not(target_family = "wasm"))]
+fn choose_adapter(
+    candidates: &[AdapterCandidate],
+    power_preference: wgpu::PowerPreference,
+    preferred_backends: wgpu::Backends,
+) -> Option<usize> {
+    use wgpu::DeviceType::{DiscreteGpu, IntegratedGpu};
+    (candidates.iter().enumerate())
+        .filter(|(_, candidate)| candidate.capable && candidate.presents)
+        .max_by_key(|(_, candidate)| {
+            let type_rank = match (power_preference, candidate.device_type) {
+                (wgpu::PowerPreference::HighPerformance, DiscreteGpu) => 3,
+                (wgpu::PowerPreference::LowPower, IntegratedGpu) => 3,
+                (_, DiscreteGpu) => 2,
+                (_, IntegratedGpu) => 1,
+                _ => 0,
+            };
+            (
+                preferred_backends.contains(wgpu::Backends::from(candidate.backend)),
+                type_rank,
+                candidate.has_optional,
+            )
+        })
+        .map(|(index, _)| index)
 }
 
 pub struct WgpuContext {
@@ -230,170 +277,170 @@ impl WgpuContext {
 
         // ============ Native-only path below ============
         #[cfg(not(target_family = "wasm"))]
-        {
-            // Features WGPUI itself needs for its rendering pipeline.
-            let wgpui_features = wgpu::Features::TEXTURE_BINDING_ARRAY
-                | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
-                | wgpu::Features::PRIMITIVE_INDEX
-                | wgpu::Features::INDIRECT_FIRST_INSTANCE;
+        Self::with_instance(instance, options, None)
+    }
 
-            let required_features = wgpui_features | options.additional_features;
+    /// A context whose adapter can present to `window`, or `None` if this
+    /// one's already can.
+    ///
+    /// [`Self::new`] runs before there is a window, so on a machine with two
+    /// GPUs it can rank first the one that has no way to the display.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn presenting_to(
+        &self,
+        options: &WgpuOptions,
+        window: &winit::window::Window,
+    ) -> anyhow::Result<Option<Self>> {
+        // The host's factory chose this GPU for reasons of its own.
+        if options.gpu_factory.is_some() {
+            return Ok(None);
+        }
+        let surface = self.instance.create_surface(window)?;
+        if self.adapter.is_surface_supported(&surface) {
+            return Ok(None);
+        }
+        let info = self.adapter.get_info();
+        log::warn!(
+            "{} ({:?}) cannot present to the window; looking for a GPU that can",
+            info.name,
+            info.backend
+        );
+        Self::with_instance(self.instance.clone(), options, Some(&surface)).map(Some)
+    }
 
-            if let Some(factory) = &options.gpu_factory {
-                // What the usual path below also requires.
-                let features = required_features
-                    | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
-                    | wgpu::Features::TIMESTAMP_QUERY
-                    | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
-                match factory(features) {
-                    Some(Ok((instance, adapter, device, queue))) => {
-                        return Self::create_buffers(
-                            instance,
-                            adapter,
-                            device,
-                            queue,
-                            options.desired_maximum_frame_latency,
-                        );
-                    }
-                    Some(Err(error)) => {
-                        log::warn!("The host's GPU could not be made, using the usual one: {error:#}")
-                    }
-                    None => {}
+    #[cfg(not(target_family = "wasm"))]
+    fn with_instance(
+        instance: wgpu::Instance,
+        options: &WgpuOptions,
+        surface: Option<&wgpu::Surface<'_>>,
+    ) -> anyhow::Result<Self> {
+        // Features WGPUI itself needs for its rendering pipeline.
+        let wgpui_features = wgpu::Features::TEXTURE_BINDING_ARRAY
+            | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+            | wgpu::Features::PRIMITIVE_INDEX
+            | wgpu::Features::INDIRECT_FIRST_INSTANCE;
+
+        let required_features = wgpui_features | options.additional_features;
+
+        if let Some(factory) = &options.gpu_factory {
+            // What the usual path below also requires.
+            let features = required_features
+                | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
+                | wgpu::Features::TIMESTAMP_QUERY
+                | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+            match factory(features) {
+                Some(Ok((instance, adapter, device, queue))) => {
+                    return Self::create_buffers(
+                        instance,
+                        adapter,
+                        device,
+                        queue,
+                        options.desired_maximum_frame_latency,
+                    );
                 }
-            }
-
-            let adapters = pollster::block_on(instance.enumerate_adapters(options.backends));
-            let found: Vec<_> = (adapters.iter())
-                .map(|adapter| (adapter.get_info(), adapter.features()))
-                .collect();
-
-            // On macOS, some features are optional — prefer adapters that expose them
-            // but do not require them, since Metal may not advertise them on all hardware.
-            // On all other platforms, require them outright.
-            #[cfg(target_os = "macos")]
-            let (adapter, device_features) = {
-                let optional_features = wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
-                    | wgpu::Features::TIMESTAMP_QUERY
-                    | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
-                let adapter = adapters
-                    .into_iter()
-                    .filter(|adapter| adapter.features().contains(required_features))
-                    .max_by_key(|adapter| {
-                        let info = adapter.get_info();
-                        let type_rank = match (options.power_preference, info.device_type) {
-                            (
-                                wgpu::PowerPreference::HighPerformance,
-                                wgpu::DeviceType::DiscreteGpu,
-                            ) => 3,
-                            (wgpu::PowerPreference::LowPower, wgpu::DeviceType::IntegratedGpu) => 3,
-                            (_, wgpu::DeviceType::DiscreteGpu) => 2,
-                            (_, wgpu::DeviceType::IntegratedGpu) => 1,
-                            _ => 0,
-                        };
-                        (
-                            options.preferred_backends.contains(wgpu::Backends::from(info.backend)),
-                            type_rank,
-                            adapter.features().contains(optional_features),
-                        )
-                    })
-                    .ok_or_else(|| no_usable_gpu(&found, required_features))?;
-                let device_features = if adapter.features().contains(optional_features) {
-                    required_features | optional_features
-                } else {
-                    required_features
-                };
-                (adapter, device_features)
-            };
-
-            // On non-macOS native, additionally require profiling features.
-            #[cfg(all(not(target_os = "macos"), not(target_family = "wasm")))]
-            let (adapter, device_features) = {
-                let required_features = required_features
-                    | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
-                    | wgpu::Features::TIMESTAMP_QUERY
-                    | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
-                let adapter = adapters
-                    .into_iter()
-                    .filter(|adapter| adapter.features().contains(required_features))
-                    .max_by_key(|adapter| {
-                        let info = adapter.get_info();
-                        let type_rank = match (options.power_preference, info.device_type) {
-                            (
-                                wgpu::PowerPreference::HighPerformance,
-                                wgpu::DeviceType::DiscreteGpu,
-                            ) => 3,
-                            (wgpu::PowerPreference::LowPower, wgpu::DeviceType::IntegratedGpu) => 3,
-                            (_, wgpu::DeviceType::DiscreteGpu) => 2,
-                            (_, wgpu::DeviceType::IntegratedGpu) => 1,
-                            _ => 0,
-                        };
-                        (
-                            options.preferred_backends.contains(wgpu::Backends::from(info.backend)),
-                            type_rank,
-                        )
-                    })
-                    .ok_or_else(|| no_usable_gpu(&found, required_features))?;
-                (adapter, required_features)
-            };
-
-            // PIPELINE_STATISTICS_QUERY is best-effort on every platform (unlike
-            // TIMESTAMP_QUERY/TIMESTAMP_QUERY_INSIDE_ENCODERS above, which are
-            // already required outright on non-macOS): cross-backend wgpu 30
-            // support for it is thin, so it's runtime-checked rather than folded
-            // into `required_features` even on non-macOS.
-            #[cfg(feature = "flamegraph")]
-            let device_features = {
-                let pipeline_statistics_query = wgpu::Features::PIPELINE_STATISTICS_QUERY;
-                if adapter.features().contains(pipeline_statistics_query) {
-                    device_features | pipeline_statistics_query
-                } else {
-                    device_features
+                Some(Err(error)) => {
+                    log::warn!("The host's GPU could not be made, using the usual one: {error:#}")
                 }
-            };
-
-            let ray_queries_enabled = options.hardware_ray_queries
-                && adapter
-                    .features()
-                    .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
-            if options.hardware_ray_queries && !ray_queries_enabled {
-                log::warn!(
-                    "Hardware ray queries were requested but the selected adapter does not support them"
-                );
+                None => {}
             }
-            let device_features = if ray_queries_enabled {
-                device_features | wgpu::Features::EXPERIMENTAL_RAY_QUERY
+        }
+
+        let adapters = pollster::block_on(instance.enumerate_adapters(options.backends));
+        let found: Vec<_> = (adapters.iter())
+            .map(|adapter| (adapter.get_info(), adapter.features()))
+            .collect();
+
+        // On macOS, some features are optional — prefer adapters that expose them
+        // but do not require them, since Metal may not advertise them on all hardware.
+        // On all other platforms, require them outright.
+        let profiling_features = wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
+            | wgpu::Features::TIMESTAMP_QUERY
+            | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        let (required_features, optional_features) = if cfg!(target_os = "macos") {
+            (required_features, profiling_features)
+        } else {
+            (required_features | profiling_features, wgpu::Features::empty())
+        };
+        let candidates: Vec<_> = (adapters.iter())
+            .map(|adapter| {
+                let info = adapter.get_info();
+                AdapterCandidate {
+                    backend: info.backend,
+                    device_type: info.device_type,
+                    capable: adapter.features().contains(required_features),
+                    presents: surface
+                        .is_none_or(|surface| adapter.is_surface_supported(surface)),
+                    has_optional: adapter.features().contains(optional_features),
+                }
+            })
+            .collect();
+        let chosen = choose_adapter(
+            &candidates,
+            options.power_preference,
+            options.preferred_backends,
+        );
+        let adapter = chosen
+            .and_then(|index| adapters.into_iter().nth(index))
+            .ok_or_else(|| no_usable_gpu(&found, required_features))?;
+        let device_features = required_features | (adapter.features() & optional_features);
+
+        // PIPELINE_STATISTICS_QUERY is best-effort on every platform (unlike
+        // TIMESTAMP_QUERY/TIMESTAMP_QUERY_INSIDE_ENCODERS above, which are
+        // already required outright on non-macOS): cross-backend wgpu 30
+        // support for it is thin, so it's runtime-checked rather than folded
+        // into `required_features` even on non-macOS.
+        #[cfg(feature = "flamegraph")]
+        let device_features = {
+            let pipeline_statistics_query = wgpu::Features::PIPELINE_STATISTICS_QUERY;
+            if adapter.features().contains(pipeline_statistics_query) {
+                device_features | pipeline_statistics_query
             } else {
                 device_features
-            } | (adapter.features() & options.optional_features);
-            let descriptor = wgpu::DeviceDescriptor {
-                    label: None,
-                    required_features: device_features,
-                    // The unsafe acknowledgement is reachable only through the
-                    // explicit, persisted experimental-feature opt-in above.
-                    experimental_features: if ray_queries_enabled {
-                        unsafe { wgpu::ExperimentalFeatures::enabled() }
-                    } else {
-                        wgpu::ExperimentalFeatures::disabled()
-                    },
-                    required_limits: wgpu::Limits {
-                        max_binding_array_elements_per_shader_stage: 512,
-                        ..adapter.limits()
-                    },
-                    ..Default::default()
-            };
-            let (device, queue) = match &options.device_factory {
-                Some(factory) => factory(&adapter, &descriptor)?,
-                None => pollster::block_on(adapter.request_device(&descriptor))?,
-            };
+            }
+        };
 
-            Self::create_buffers(
-                instance,
-                adapter,
-                device,
-                queue,
-                options.desired_maximum_frame_latency,
-            )
-        } // end #[cfg(not(target_family = "wasm"))]
+        let ray_queries_enabled = options.hardware_ray_queries
+            && adapter
+                .features()
+                .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+        if options.hardware_ray_queries && !ray_queries_enabled {
+            log::warn!(
+                "Hardware ray queries were requested but the selected adapter does not support them"
+            );
+        }
+        let device_features = if ray_queries_enabled {
+            device_features | wgpu::Features::EXPERIMENTAL_RAY_QUERY
+        } else {
+            device_features
+        } | (adapter.features() & options.optional_features);
+        let descriptor = wgpu::DeviceDescriptor {
+                label: None,
+                required_features: device_features,
+                // The unsafe acknowledgement is reachable only through the
+                // explicit, persisted experimental-feature opt-in above.
+                experimental_features: if ray_queries_enabled {
+                    unsafe { wgpu::ExperimentalFeatures::enabled() }
+                } else {
+                    wgpu::ExperimentalFeatures::disabled()
+                },
+                required_limits: wgpu::Limits {
+                    max_binding_array_elements_per_shader_stage: 512,
+                    ..adapter.limits()
+                },
+                ..Default::default()
+        };
+        let (device, queue) = match &options.device_factory {
+            Some(factory) => factory(&adapter, &descriptor)?,
+            None => pollster::block_on(adapter.request_device(&descriptor))?,
+        };
+
+        Self::create_buffers(
+            instance,
+            adapter,
+            device,
+            queue,
+            options.desired_maximum_frame_latency,
+        )
     }
 
     /// Async constructor for WASM. Enumerates adapters and creates device+buffers
@@ -801,6 +848,71 @@ mod tests {
         assert!(
             error.is_none(),
             "{label} should accept a copy_buffer_to_buffer read (COPY_SRC), got: {error:?}"
+        );
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod adapter_ranking_tests {
+    use super::{AdapterCandidate, choose_adapter};
+    use wgpu::{Backend, Backends, DeviceType, PowerPreference};
+
+    fn adapter(device_type: DeviceType) -> AdapterCandidate {
+        AdapterCandidate {
+            backend: Backend::Vulkan,
+            device_type,
+            capable: true,
+            presents: true,
+            has_optional: false,
+        }
+    }
+
+    fn choose(candidates: &[AdapterCandidate], preference: PowerPreference) -> Option<usize> {
+        choose_adapter(candidates, preference, Backends::empty())
+    }
+
+    #[test]
+    fn the_power_preference_picks_the_kind_of_gpu() {
+        let adapters = [
+            adapter(DeviceType::Cpu),
+            adapter(DeviceType::IntegratedGpu),
+            adapter(DeviceType::DiscreteGpu),
+        ];
+        assert_eq!(choose(&adapters, PowerPreference::HighPerformance), Some(2));
+        assert_eq!(choose(&adapters, PowerPreference::LowPower), Some(1));
+    }
+
+    #[test]
+    fn a_gpu_that_cannot_present_is_passed_over() {
+        let discrete = AdapterCandidate {
+            presents: false,
+            ..adapter(DeviceType::DiscreteGpu)
+        };
+        let adapters = [discrete, adapter(DeviceType::IntegratedGpu)];
+        assert_eq!(choose(&adapters, PowerPreference::HighPerformance), Some(1));
+        assert_eq!(choose(&[discrete], PowerPreference::HighPerformance), None);
+    }
+
+    #[test]
+    fn a_gpu_without_the_required_features_is_passed_over() {
+        let discrete = AdapterCandidate {
+            capable: false,
+            ..adapter(DeviceType::DiscreteGpu)
+        };
+        let adapters = [discrete, adapter(DeviceType::IntegratedGpu)];
+        assert_eq!(choose(&adapters, PowerPreference::HighPerformance), Some(1));
+    }
+
+    #[test]
+    fn a_preferred_backend_comes_before_the_kind_of_gpu() {
+        let integrated = AdapterCandidate {
+            backend: Backend::Dx12,
+            ..adapter(DeviceType::IntegratedGpu)
+        };
+        let adapters = [adapter(DeviceType::DiscreteGpu), integrated];
+        assert_eq!(
+            choose_adapter(&adapters, PowerPreference::HighPerformance, Backends::DX12),
+            Some(1)
         );
     }
 }
