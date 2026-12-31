@@ -226,6 +226,10 @@ name = "creating_components"
 path = "examples/learn/creating_components.rs"
 
 [[example]]
+name = "task_list"
+path = "examples/learn/task_list.rs"
+
+[[example]]
 name = "layout"
 path = "examples/learn/layout.rs"
 
