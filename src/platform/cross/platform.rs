@@ -1897,6 +1897,14 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                 window.request_frame(false);
             }
 
+            // On X11 and Windows, winit presses every key that is down when a
+            // window gets the focus. That press was meant for another window.
+            winit::event::WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: true,
+                ..
+            } if event.state == winit::event::ElementState::Pressed => {}
+
             winit::event::WindowEvent::KeyboardInput { event, .. } => {
                 #[cfg(not(target_family = "wasm"))]
                 let native_text = {
