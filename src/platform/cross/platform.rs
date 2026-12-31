@@ -1,9 +1,9 @@
 use crate::{
     BackgroundExecutor, Capslock, DummyKeyboardMapper, ExternalPaths, FileDropEvent,
-    ForegroundExecutor, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent,
-    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform,
-    PlatformInput, PlatformWindow as _, PriorityQueueReceiver, RunnableVariant, ScrollWheelEvent,
-    WgpuOptions,
+    ForegroundExecutor, KeyDownEvent, KeyUpEvent, Keystroke, ModifierSides, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Platform, PlatformInput, PlatformWindow as _, PriorityQueueReceiver,
+    RunnableVariant, ScrollWheelEvent, WgpuOptions,
     platform::cross::{
         compositor::Compositor,
         dispatcher::{CrossEvent, Dispatcher},
@@ -263,6 +263,7 @@ struct AppState {
     callbacks: Rc<PlatformCallbacks>,
     main_rx: PriorityQueueReceiver<RunnableVariant>,
     current_modifiers: Modifiers,
+    modifier_sides: ModifierSides,
     pressed_button: Option<MouseButton>,
     click_state: ClickState,
     active_window_id: Cell<Option<winit::window::WindowId>>,
@@ -419,6 +420,7 @@ impl Platform for CrossPlatform {
             callbacks: self.callbacks.clone(),
             main_rx: self.main_rx.clone(),
             current_modifiers: Modifiers::default(),
+            modifier_sides: ModifierSides::default(),
             pressed_button: None,
             click_state: ClickState {
                 last_button: MouseButton::Left,
@@ -449,6 +451,7 @@ impl Platform for CrossPlatform {
             callbacks: self.callbacks.clone(),
             main_rx: self.main_rx.clone(),
             current_modifiers: Modifiers::default(),
+            modifier_sides: ModifierSides::default(),
             pressed_button: None,
             click_state: ClickState {
                 last_button: MouseButton::Left,
@@ -1917,6 +1920,25 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
                 let modifiers = self.current_modifiers;
                 let state = event.state;
 
+                // Modifier keys make no keystroke, and winit's modifier state
+                // does not say the side on most platforms: the physical key
+                // does.
+                let down = state == winit::event::ElementState::Pressed;
+                if set_modifier_side(&mut self.modifier_sides, event.physical_key, down) {
+                    let platform_event = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                        modifiers,
+                        capslock: Capslock::default(),
+                        sides: Some(self.modifier_sides),
+                    });
+                    window
+                        .0
+                        .state
+                        .callbacks
+                        .invoke_mut(&window.0.state.callbacks.on_input, |cb| {
+                            cb(platform_event.clone());
+                        });
+                }
+
                 if matches!(event.logical_key, winit::keyboard::Key::Dead(_))
                     && state == winit::event::ElementState::Pressed
                     && let Some(mut input_handler) = window.0.state.input_handler.take()
@@ -1985,12 +2007,23 @@ impl winit::application::ApplicationHandler<CrossEvent> for AppState {
             winit::event::WindowEvent::ModifiersChanged(new_modifiers) => {
                 let modifiers = winit_modifiers_to_gpui(new_modifiers.state());
                 self.current_modifiers = modifiers;
+                // A release that went elsewhere must not leave a side down.
+                for side in [
+                    &mut self.modifier_sides.left,
+                    &mut self.modifier_sides.right,
+                ] {
+                    side.shift &= modifiers.shift;
+                    side.control &= modifiers.control;
+                    side.alt &= modifiers.alt;
+                    side.platform &= modifiers.platform;
+                }
 
                 window.0.state.modifiers.set(modifiers);
 
                 let platform_event = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
                     modifiers,
                     capslock: Capslock::default(),
+                    sides: Some(self.modifier_sides),
                 });
 
                 window
@@ -2612,6 +2645,32 @@ fn find_action_at_index<'a>(
     None
 }
 
+/// Note a physical modifier key going down or up. Returns whether that changed
+/// which keys are down; other keys change nothing.
+fn set_modifier_side(
+    sides: &mut ModifierSides,
+    key: winit::keyboard::PhysicalKey,
+    down: bool,
+) -> bool {
+    use winit::keyboard::{KeyCode, PhysicalKey};
+
+    let PhysicalKey::Code(code) = key else {
+        return false;
+    };
+    let held = match code {
+        KeyCode::ShiftLeft => &mut sides.left.shift,
+        KeyCode::ShiftRight => &mut sides.right.shift,
+        KeyCode::ControlLeft => &mut sides.left.control,
+        KeyCode::ControlRight => &mut sides.right.control,
+        KeyCode::AltLeft => &mut sides.left.alt,
+        KeyCode::AltRight => &mut sides.right.alt,
+        KeyCode::SuperLeft => &mut sides.left.platform,
+        KeyCode::SuperRight => &mut sides.right.platform,
+        _ => return false,
+    };
+    std::mem::replace(held, down) != down
+}
+
 fn winit_key_to_keystroke(
     logical_key: &winit::keyboard::Key,
     modifiers: Modifiers,
@@ -2703,10 +2762,32 @@ fn winit_key_to_keystroke(
 
 #[cfg(test)]
 mod tests {
-    use super::{clipboard_item_from_contents, system_clipboard_contents, winit_key_to_keystroke};
-    use crate::{ClipboardEntry, ClipboardFormat, ClipboardItem, Modifiers};
+    use super::{
+        clipboard_item_from_contents, set_modifier_side, system_clipboard_contents,
+        winit_key_to_keystroke,
+    };
+    use crate::{ClipboardEntry, ClipboardFormat, ClipboardItem, ModifierSides, Modifiers};
     use clipboard_rs::ClipboardContent;
     use winit::keyboard::{Key, NamedKey};
+
+    #[test]
+    fn a_modifier_key_is_noted_on_its_own_side() {
+        use winit::keyboard::{KeyCode, PhysicalKey};
+
+        let mut sides = ModifierSides::default();
+        let right_shift = PhysicalKey::Code(KeyCode::ShiftRight);
+        assert!(set_modifier_side(&mut sides, right_shift, true));
+        assert!(sides.right.shift && !sides.left.shift);
+        // A repeat changes nothing, and neither does a key that is no modifier.
+        assert!(!set_modifier_side(&mut sides, right_shift, true));
+        assert!(!set_modifier_side(
+            &mut sides,
+            PhysicalKey::Code(KeyCode::KeyW),
+            true
+        ));
+        assert!(set_modifier_side(&mut sides, right_shift, false));
+        assert_eq!(sides, ModifierSides::default());
+    }
 
     #[test]
     fn translates_space_to_text_input() {
