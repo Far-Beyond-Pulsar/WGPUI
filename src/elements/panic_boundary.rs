@@ -110,9 +110,8 @@ impl Element for PanicBoundary {
         let is_child = failed.is_none();
         let mut element = match failed {
             Some(message) => {
-                let boundary = id.clone();
                 let retry: RetryPanicked = Rc::new(move |window: &mut Window, _: &mut App| {
-                    window.retry_panic_boundary(&boundary);
+                    window.retry_panic_boundary(&id);
                 });
                 (self.fallback)(message, retry, window, cx)
             }
