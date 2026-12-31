@@ -696,7 +696,7 @@ impl BackgroundExecutor {
         }
 
         #[cfg(not(target_family = "wasm"))]
-        let count = num_cpus::get();
+        let count = available_cores();
         #[cfg(target_family = "wasm")]
         let count = 1;
         count
@@ -900,4 +900,9 @@ impl Drop for Scope<'_> {
         self.executor.block(futures::StreamExt::next(&mut self.rx));
         }
     }
+}
+
+/// How many threads the machine can run at once, or 1 where it cannot say.
+pub(crate) fn available_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }

@@ -44,7 +44,7 @@ impl Dispatcher {
             main_tx,
             proxy,
             #[cfg(not(target_family = "wasm"))]
-            threadpool: ThreadPool::new(num_cpus::get() * 8, run_runnable),
+            threadpool: ThreadPool::new(crate::executor::available_cores() * 8, run_runnable),
         }
     }
 }

@@ -964,7 +964,7 @@ const SPAN_SHARD_BUDGET_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SHARD_SPANS: usize = SPAN_SHARD_BUDGET_BYTES / core::mem::size_of::<CpuSpan>();
 const SPAN_SHARDS: usize = 16;
 
-type ShardSpans = circular_buffer::CircularBuffer<MAX_SHARD_SPANS, CpuSpan>;
+type ShardSpans = circular_buffer::FixedCircularBuffer<CpuSpan, MAX_SHARD_SPANS>;
 
 /// Completed spans, sharded by thread rather than kept per thread so that no
 /// thread-local (and no cleanup at thread exit) is needed. Each span carries
