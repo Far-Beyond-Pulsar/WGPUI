@@ -1,7 +1,7 @@
 #![allow(missing_docs)]
 use crate::{
-    Bounds, Capslock, Context, Empty, IntoElement, Keystroke, Modifiers, Pixels, Point, Render,
-    Window, point, seal::Sealed,
+    Bounds, Capslock, Context, Empty, IntoElement, Keystroke, ModifierSides, Modifiers, Pixels,
+    Point, Render, Window, point, seal::Sealed,
 };
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
@@ -68,6 +68,11 @@ pub struct ModifiersChangedEvent {
     pub modifiers: Modifiers,
     /// The new state of the capslock key
     pub capslock: Capslock,
+    /// Which physical modifier keys are down, for those who tell the left
+    /// one from the right. `None` where the platform does not say (a
+    /// simulated event). A key's side can be known one event after
+    /// `modifiers` says it is down: the platform then sends another event.
+    pub sides: Option<ModifierSides>,
 }
 
 impl Sealed for ModifiersChangedEvent {}
