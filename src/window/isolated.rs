@@ -244,8 +244,11 @@ impl Window {
         let _arena_scope = ElementArenaScope::enter(cx.element_arena());
         self.invalidator.set_phase(DrawPhase::Prepaint);
         self.isolated_rerendering = true;
-        let ((element, measured), accessed) = cx.detect_accessed_entities_with(false, |cx| {
-            self.with_rendered_view(id, |window| {
+        // A panic here must not leave the scratch frame in place of the real one.
+        // It is caught, everything is put back, and the walk then renders the
+        // view under whatever panic boundary it has.
+        let (drawn, accessed) = cx.detect_accessed_entities_with(false, |cx| {
+            cx.catch_panic(|cx| self.with_rendered_view(id, |window| {
                 let mut element = view.render_element(window, cx);
                 let measured = if auto_height {
                     // Content height at this width, as the walk measures it.
@@ -260,8 +263,12 @@ impl Window {
                 };
                 element.prepaint_at(bounds.origin, window, cx);
                 (element, measured)
-            })
+            }))
         });
+        let (element, measured, mut panicked) = match drawn {
+            Ok((element, measured)) => (Some(element), measured, false),
+            Err(_) => (None, None, true),
+        };
 
         // A different height is for the ancestors to lay out around.
         let resized = measured.is_some_and(|height| (height - bounds.size.height).abs() > px(0.5));
@@ -270,14 +277,20 @@ impl Window {
         let same_hitboxes = self.isolated_hitbox_ids.is_empty()
             && self.next_frame.hitboxes.len() == expected_hitboxes;
         self.isolated_hitbox_ids.clear();
-        let mut element = element;
-        if !resized && same_hitboxes {
+        if let Some(mut element) = element
+            && !resized
+            && same_hitboxes
+        {
             self.invalidator.set_phase(DrawPhase::Paint);
-            self.with_rendered_view(id, |window| {
-                window.record_layer(layer_key, cache_key, LayerPolicy::compat(), |window| {
-                    element.paint(window, cx)
-                });
-            });
+            panicked = cx
+                .catch_panic(|cx| {
+                    self.with_rendered_view(id, |window| {
+                        window.record_layer(layer_key, cache_key, LayerPolicy::compat(), |window| {
+                            element.paint(window, cx)
+                        });
+                    })
+                })
+                .is_err();
         }
 
         self.element_id_stack = saved_ids;
@@ -286,6 +299,9 @@ impl Window {
         self.element_opacity = saved_opacity;
         mem::swap(&mut self.next_frame, &mut *scratch);
         self.isolated_rerendering = false;
+        if panicked {
+            self.reset_draw_stacks();
+        }
 
         // Element state the subtree used moved from the previous frame into the
         // scratch one; hand it to the real frame, or it would be swept.
@@ -295,6 +311,16 @@ impl Window {
         self.next_frame
             .accessed_element_states
             .extend(scratch.accessed_element_states.drain(..));
+
+        if panicked {
+            scratch.clear();
+            self.isolated_scratch = Some(scratch);
+            if let Some(layer) = self.layers.get_mut(&layer_key) {
+                layer.needs |= Invalidation::all();
+            }
+            self.invalidator.set_phase(phase);
+            return false;
+        }
 
         // Put the re-render's listeners where the walk will replay them from.
         let mut patched = false;

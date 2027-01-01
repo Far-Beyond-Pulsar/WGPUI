@@ -67,6 +67,7 @@ use uuid::Uuid;
 
 mod prompts;
 mod isolated;
+mod panic_boundary;
 #[cfg(test)]
 mod oracle;
 mod replay_records;
@@ -1658,6 +1659,9 @@ pub(crate) struct DeferredDraw {
     parent_node: DispatchNodeId,
     element_id_stack: SmallVec<[ElementId; 32]>,
     text_style_stack: Vec<TextStyleRefinement>,
+    /// The panic boundaries it was deferred from inside: a panic while it is
+    /// drawn is theirs, though it is drawn after the tree.
+    boundaries: SmallVec<[GlobalElementId; 4]>,
     element: Option<AnyElement>,
     absolute_offset: Point<Pixels>,
     prepaint_range: Range<PrepaintStateIndex>,
@@ -2089,6 +2093,7 @@ pub struct Window {
     pub(crate) isolated_hitbox_ids: std::collections::VecDeque<HitboxId>,
     /// Set while an isolated view re-renders into the scratch frame.
     pub(crate) isolated_rerendering: bool,
+    pub(crate) panic_boundaries: panic_boundary::PanicBoundaries,
     focus_listeners: SubscriberSet<(), AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SubscriberSet<(), AnyObserver>,
     default_prevented: bool,
@@ -2718,6 +2723,7 @@ impl Window {
             isolated_scratch: None,
             isolated_hitbox_ids: Default::default(),
             isolated_rerendering: false,
+            panic_boundaries: Default::default(),
             focus_listeners: SubscriberSet::new(),
             focus_lost_listeners: SubscriberSet::new(),
             default_prevented: true,
@@ -3955,7 +3961,7 @@ impl Window {
             // visited by a frame that never looked at anything.
             self.layer_frame = self.layer_frame.wrapping_add(1);
             self.rerecord_isolated_views(cx);
-            self.draw_roots(cx);
+            self.draw_past_panics(cx, Self::draw_roots);
             self.evict_stale_layers();
 
             // Validate mode: logs that occlusion is active. The full
@@ -4570,6 +4576,7 @@ impl Window {
         let absolute_offset = deferred_draw.absolute_offset;
         let replayed_range = deferred_draw.prepaint_range.clone();
         let parent_node = deferred_draw.parent_node;
+        self.panic_boundaries.open = deferred_draw.boundaries.clone();
         self.next_frame.dispatch_tree.set_active_node(parent_node);
 
         let prepaint_start = self.prepaint_index();
@@ -4586,6 +4593,7 @@ impl Window {
             self.replay_frame_effects(&replayed_range, cx);
         }
         let prepaint_end = self.prepaint_index();
+        self.panic_boundaries.open.clear();
 
         let deferred_draw = &mut self.next_frame.deferred_draws[ix];
         deferred_draw.element = element;
@@ -4610,6 +4618,7 @@ impl Window {
                 .set_active_node(deferred_draw.parent_node);
 
             let paint_start = self.paint_index();
+            self.panic_boundaries.open = deferred_draw.boundaries.clone();
             if let Some(element) = deferred_draw.element.as_mut() {
                 self.with_rendered_view(deferred_draw.current_view, |window| {
                     element.paint(window, cx);
@@ -4617,6 +4626,7 @@ impl Window {
             } else {
                 self.reuse_paint(deferred_draw.paint_range.clone());
             }
+            self.panic_boundaries.open.clear();
             let paint_end = self.paint_index();
             deferred_draw.paint_range = paint_start..paint_end;
         }
@@ -4632,6 +4642,7 @@ impl Window {
                 .set_active_node(deferred_draw.parent_node);
 
             let paint_start = self.paint_index();
+            self.panic_boundaries.open = deferred_draw.boundaries.clone();
             if let Some(element) = deferred_draw.element.as_mut() {
                 self.with_rendered_view(deferred_draw.current_view, |window| {
                     element.paint(window, cx);
@@ -4639,6 +4650,7 @@ impl Window {
             } else {
                 self.reuse_paint(deferred_draw.paint_range.clone());
             }
+            self.panic_boundaries.open.clear();
             let paint_end = self.paint_index();
             deferred_draw.paint_range = paint_start..paint_end;
         }
@@ -4936,6 +4948,7 @@ impl Window {
                     parent_node: reused_subtree.refresh_node_id(deferred_draw.parent_node),
                     element_id_stack: deferred_draw.element_id_stack.clone(),
                     text_style_stack: deferred_draw.text_style_stack.clone(),
+                    boundaries: deferred_draw.boundaries.clone(),
                     priority: deferred_draw.priority,
                     element: None,
                     absolute_offset: deferred_draw.absolute_offset,
@@ -5523,6 +5536,7 @@ impl Window {
             parent_node,
             element_id_stack: self.element_id_stack.clone(),
             text_style_stack: self.text_style_stack.clone(),
+            boundaries: self.panic_boundaries.open.clone(),
             priority,
             element: Some(element),
             absolute_offset,
