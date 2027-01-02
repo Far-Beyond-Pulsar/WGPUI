@@ -267,6 +267,7 @@ struct WgpuPipelines {
     mono_sprites_pipeline: wgpu::RenderPipeline,
     poly_sprites_pipeline: wgpu::RenderPipeline,
     surfaces_pipeline: wgpu::RenderPipeline,
+    layer_surfaces_pipeline: wgpu::RenderPipeline,
     paths_pipeline: wgpu::RenderPipeline,
 }
 
@@ -356,7 +357,7 @@ impl WgpuPipelines {
             write_mask: wgpu::ColorWrites::ALL,
         })];
 
-        // What a filter samples was already blended into a texture, which
+        // What a filter or a layer composite samples was already blended into a texture, which
         // leaves it premultiplied whatever the window's alpha mode is.
         let filter_color_targets = &[Some(wgpu::ColorTargetState {
             format: surface_configuration.format,
@@ -979,6 +980,33 @@ impl WgpuPipelines {
                         entry_point: Some("fs_surface"),
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
                         targets: color_targets,
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                },
+            ),
+
+            layer_surfaces_pipeline: context.device.create_render_pipeline(
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some("layer_surfaces"),
+                    layout: Some(&surfaces_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &surfaces_shader,
+                        entry_point: Some("vs_surface"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+                        ..Default::default()
+                    },
+                    depth_stencil: None,
+                    fragment: Some(wgpu::FragmentState {
+                        module: &surfaces_shader,
+                        entry_point: Some("fs_layer_surface"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        targets: filter_color_targets,
                     }),
                     multisample: wgpu::MultisampleState::default(),
                     multiview_mask: None,
@@ -4647,7 +4675,7 @@ impl WgpuRenderer {
                                     },
                                 );
 
-                                pass.set_pipeline(&self.pipelines.surfaces_pipeline);
+                                pass.set_pipeline(&self.pipelines.layer_surfaces_pipeline);
                                 pass.set_bind_group(0, &self.pipelines.globals_bind_group, &[]);
                                 pass.set_bind_group(1, &surface_bind_group, &[]);
                                 pass.draw(0..4, 0..1);
