@@ -1723,7 +1723,7 @@ fn render_stripes_direct(harness: &PixelHarness, dy: f32) -> Vec<u8> {
 /// into an offscreen texture via the same oversized-viewport-plus-scissor
 /// technique `emit_layer_texture_render`'s render pass uses in production,
 /// then composite that texture shifted by `content_offset` through
-/// `surfaces_pipeline` — the same shader and bind-group shape
+/// `layer_surfaces_pipeline` — the same bind-group shape
 /// `paint_layer_texture_surface` builds in production.
 fn render_stripes_via_buffer(
     harness: &mut PixelHarness,
@@ -1922,7 +1922,7 @@ fn render_stripes_via_buffer(
     }
 
     // Composite: draw the baked texture, shifted by `content_offset`,
-    // through `surfaces_pipeline`.
+    // through `layer_surfaces_pipeline`.
     let composite_target = harness.context.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("overscroll buffer test composite target"),
         size: wgpu::Extent3d { width: WIDTH, height: HEIGHT, depth_or_array_layers: 1 },
@@ -2001,7 +2001,7 @@ fn render_stripes_via_buffer(
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&harness.pipelines.surfaces_pipeline);
+        pass.set_pipeline(&harness.pipelines.layer_surfaces_pipeline);
         pass.set_bind_group(0, &harness.pipelines.globals_bind_group, &[]);
         pass.set_bind_group(1, &surface_bind_group, &[]);
         pass.draw(0..4, 0..1);

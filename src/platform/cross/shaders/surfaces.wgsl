@@ -75,3 +75,13 @@ fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
         params.color_conversion != 0u);
     return select(vec4<f32>(0.0), result, inside);
 }
+
+// A retained layer's texture was blended into, which leaves it premultiplied
+// whatever the window's alpha mode is. External surfaces (`fs_surface`) hold
+// straight alpha.
+@fragment
+fn fs_layer_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
+    let inside = !any(input.clip_distances < vec4<f32>(0.0));
+    let color = textureSample(t_surface, s_surface, input.tex_coord);
+    return select(vec4<f32>(0.0), color, inside);
+}

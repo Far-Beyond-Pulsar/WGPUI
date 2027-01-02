@@ -16465,6 +16465,86 @@ mod test {
         }
     }
 
+    /// A texture-retained layer holding what blends: a see-through fill and a
+    /// rounded corner's antialiased edge.
+    struct SeeThroughLayerView;
+
+    impl crate::Render for SeeThroughLayerView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            crate::div().size_full().bg(crate::white()).child(
+                crate::div()
+                    .id("see-through")
+                    .layer_with_policy(crate::LayerPolicy {
+                        rasterize_above: 0,
+                        ..Default::default()
+                    })
+                    // Away from the pointer at (0,0), as `RasterizedView` is.
+                    .absolute()
+                    .left(px(100.))
+                    .top(px(100.))
+                    .w(px(100.))
+                    .h(px(100.))
+                    .child(
+                        crate::div()
+                            .absolute()
+                            .left(px(5.))
+                            .top(px(5.))
+                            .size(px(40.))
+                            .bg(crate::rgba(0x3080f080)),
+                    )
+                    .child(
+                        crate::div()
+                            .absolute()
+                            .left(px(50.))
+                            .top(px(50.))
+                            .size(px(40.))
+                            .rounded(px(16.))
+                            .bg(crate::rgb(0x3080f0)),
+                    ),
+            )
+        }
+    }
+
+    /// What a layer bakes into its texture comes out premultiplied, so drawing
+    /// that texture must not apply its alpha a second time.
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn a_texture_retained_layer_looks_like_a_direct_render(cx: &mut TestAppContext) {
+        if layers_off() || rasterization_off() {
+            return;
+        }
+        let window = cx.open_window(size(px(300.), px(300.)), |_, _| SeeThroughLayerView);
+        let Some(headless) = crate::headless::HeadlessWindow::attach(window, cx) else {
+            return;
+        };
+        let direct = headless.presented();
+
+        headless.draw(cx, false);
+        window
+            .update(cx, |_, window, _| {
+                assert!(
+                    window.rendered_frame.scene.surfaces.iter().any(|surface| matches!(
+                        surface.content,
+                        crate::scene::SurfaceContent::Layer(..)
+                    )),
+                    "setup: the second frame draws the layer from its texture"
+                );
+            })
+            .unwrap();
+
+        let (width, height) = headless.size();
+        if let Err(error) = crate::headless::compare_frames(
+            &headless.presented(),
+            &direct,
+            width,
+            height,
+            "see-through layer",
+            &std::env::temp_dir(),
+        ) {
+            panic!("{error}");
+        }
+    }
+
     /// The #96 skip condition: a layer above `rasterize_above` bakes its
     /// content into a texture at record time, and a clean frame composites it
     /// with one `SurfaceContent::Layer` surface instead of slab spans.
