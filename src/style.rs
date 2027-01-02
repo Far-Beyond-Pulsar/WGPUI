@@ -586,8 +586,9 @@ impl Style {
         use crate::occlusion::compute_opaque_region;
 
         let has_solid_background = self.background.as_ref().is_some_and(|fill| {
-            fill.color()
-                .is_some_and(|color| !color.is_transparent() && color.tag == crate::BackgroundTag::Solid)
+            fill.color().is_some_and(|color| {
+                !color.is_transparent() && color.tag == crate::BackgroundTag::Solid
+            })
         });
         if !has_solid_background {
             return None;
@@ -601,7 +602,12 @@ impl Style {
         let border_inset = if has_opaque_border {
             Pixels::ZERO
         } else {
-            self.border_widths.to_pixels(rem_size).max().0.max(0.0).into()
+            self.border_widths
+                .to_pixels(rem_size)
+                .max()
+                .0
+                .max(0.0)
+                .into()
         };
 
         let has_backdrop_filter = !self.backdrop_filter.is_empty();
@@ -1314,13 +1320,13 @@ pub enum Position {
 impl From<AlignItems> for taffy::style::AlignItems {
     fn from(value: AlignItems) -> Self {
         match value {
-            AlignItems::Start => Self::Start,
-            AlignItems::End => Self::End,
-            AlignItems::FlexStart => Self::FlexStart,
-            AlignItems::FlexEnd => Self::FlexEnd,
-            AlignItems::Center => Self::Center,
-            AlignItems::Baseline => Self::Baseline,
-            AlignItems::Stretch => Self::Stretch,
+            AlignItems::Start => Self::START,
+            AlignItems::End => Self::END,
+            AlignItems::FlexStart => Self::FLEX_START,
+            AlignItems::FlexEnd => Self::FLEX_END,
+            AlignItems::Center => Self::CENTER,
+            AlignItems::Baseline => Self::BASELINE,
+            AlignItems::Stretch => Self::STRETCH,
         }
     }
 }
@@ -1328,15 +1334,15 @@ impl From<AlignItems> for taffy::style::AlignItems {
 impl From<AlignContent> for taffy::style::AlignContent {
     fn from(value: AlignContent) -> Self {
         match value {
-            AlignContent::Start => Self::Start,
-            AlignContent::End => Self::End,
-            AlignContent::FlexStart => Self::FlexStart,
-            AlignContent::FlexEnd => Self::FlexEnd,
-            AlignContent::Center => Self::Center,
-            AlignContent::Stretch => Self::Stretch,
-            AlignContent::SpaceBetween => Self::SpaceBetween,
-            AlignContent::SpaceEvenly => Self::SpaceEvenly,
-            AlignContent::SpaceAround => Self::SpaceAround,
+            AlignContent::Start => Self::START,
+            AlignContent::End => Self::END,
+            AlignContent::FlexStart => Self::FLEX_START,
+            AlignContent::FlexEnd => Self::FLEX_END,
+            AlignContent::Center => Self::CENTER,
+            AlignContent::Stretch => Self::STRETCH,
+            AlignContent::SpaceBetween => Self::SPACE_BETWEEN,
+            AlignContent::SpaceEvenly => Self::SPACE_EVENLY,
+            AlignContent::SpaceAround => Self::SPACE_AROUND,
         }
     }
 }
